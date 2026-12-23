@@ -9,3 +9,4 @@ description = "StorageBackend trait, atomic local backend, and in-memory test ba
 
 [dependencies]
 thiserror.workspace = true
+ureq.workspace = true

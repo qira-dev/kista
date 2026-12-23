@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
-//! Pluggable storage backend trait and atomic local filesystem adapter.
+//! Pluggable storage backend trait, atomic local adapter, S3 (`rustls`/SigV4),
+//! SFTP (`known_hosts` strict), retry/backoff policy, and shared conformance suite.
+
+pub mod conformance;
+pub mod retry;
+pub mod s3;
+pub mod sftp;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -361,5 +367,16 @@ mod tests {
         assert_eq!(b.list("packs/").expect("list"), vec!["packs/00/test"]);
         b.delete("packs/00/test").expect("del");
         assert!(!b.exists("packs/00/test").expect("exists"));
+        conformance::run_conformance_suite(&b);
+    }
+
+    #[test]
+    fn local_backend_passes_conformance_suite() {
+        let tmp = std::env::temp_dir().join(format!("kista_local_conf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let b = LocalBackend::new(tmp.clone());
+        b.ensure_root().expect("ensure root");
+        conformance::run_conformance_suite(&b);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

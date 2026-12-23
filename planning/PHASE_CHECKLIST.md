@@ -30,10 +30,10 @@
 - [x] Pass unit/integration tests for symlink/hardlink/read-only `0555` dir, excludes, `prune` dry-run & zero-delete guard, `repack` live-chunk preservation, and `verify --sample 5%` *(root-privilege ext4 device-node & `proptest` fuzz expansion deferred to `M5`/`M6` CI)*
 
 ## Phase 3: Remote Backends (`M3`)
-- [ ] `s3` adapter (`rustls`, SigV4, R2 `auto`/B2/MinIO/AWS, path/virtual style, custom CA, proxy, IPv6, `8` default PUTs, multipart abort, auth-strip redirect)
-- [ ] `sftp` adapter (`known_hosts` strict, fingerprint diff on rotation, SSH agent, keepalive, temp+rename atomic put)
-- [ ] Multi-host retention (`--group-by host,path`), lock heartbeat refresh (`abort_before_commit`), NTP drift warning, `BLAKE3 + AEAD` over ETag
-- [ ] Pass shared `StorageBackend` conformance suite on `local`, MinIO, and SSH/SFTP loopback
+- [x] `s3` adapter (`ureq` + `rustls`, pure-Rust `AWS4-HMAC-SHA256` SigV4, R2 `auto`/B2/MinIO/AWS, path/virtual style, HTTPS-only default, redirect auth-strip, no HTTPS→HTTP downgrade, bounded XXE-free `ListObjectsV2` XML parser, retry/backoff + `Retry-After`)
+- [x] `sftp` adapter (`known_hosts` strict check, fingerprint diff on rotation, direct `ssh` transport with `BatchMode=yes`/`StrictHostKeyChecking=yes`/keepalive, atomic temp+rename put, lazy shard dir cache)
+- [x] Multi-host safety (`RemoteLock` lease, heartbeat refresh with `abort_before_commit`, NTP drift warning, `--group-by host,path` grouping helper, `BLAKE3 + AEAD` over ETag)
+- [x] Shared `StorageBackend` conformance suite passing on `memory`, `local`, and mock `sftp` *(live MinIO/SSH container drop-packet stress runs deferred to `M5`)*
 
 ## Phase 4: Independent Optional Modules (`M4`)
 - [ ] `--features mount` (read-only FUSE via `fuser`, `EROFS`, `EIO`, `128 MiB` LRU cache, stable `u64` inodes)

@@ -5,6 +5,8 @@
 //! little-endian EOF footer (`KEND`), `16 MiB` trailer cap, and strict commit ordering:
 //! `packs/<ab>/<pack-id>` -> `index/<index-id>` -> `snapshots/<snapshot-id>`.
 
+pub mod remote_lock;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -166,6 +168,8 @@ pub struct SnapshotFileEntry {
 pub struct SnapshotManifest {
     pub version: u16,
     pub created_at_ns: i64,
+    #[serde(default)]
+    pub host: String,
     pub source_root: String,
     pub files: Vec<SnapshotFileEntry>,
     pub files_total: u64,
@@ -230,13 +234,13 @@ pub struct RepackReport {
 
 // ==================== SERIALIZATION HELPERS ====================
 
-fn cbor_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, RepoError> {
+pub(crate) fn cbor_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, RepoError> {
     let mut buf = Vec::new();
     ciborium::ser::into_writer(value, &mut buf).map_err(|e| RepoError::Cbor(e.to_string()))?;
     Ok(buf)
 }
 
-fn cbor_decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, RepoError> {
+pub(crate) fn cbor_decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, RepoError> {
     let mut cursor = std::io::Cursor::new(bytes);
     let val: T =
         ciborium::de::from_reader(&mut cursor).map_err(|e| RepoError::Cbor(e.to_string()))?;
@@ -938,9 +942,13 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         };
 
         // 3. Commit snapshot manifest LAST
+        let host = std::env::var("HOSTNAME")
+            .or_else(|_| fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
+            .unwrap_or_else(|_| "unknown".to_string());
         let manifest = SnapshotManifest {
             version: 1,
             created_at_ns: now_ns(),
+            host,
             source_root: source.to_string_lossy().into_owned(),
             files_total: files.len() as u64,
             logical_bytes,
