@@ -1,0 +1,12 @@
+[package]
+name = "kista-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional append-only HTTP server for kista (--features serve-append)"
+
+[dependencies]
+kista-backend.workspace = true
+thiserror.workspace = true

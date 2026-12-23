@@ -1,0 +1,18 @@
+[package]
+name = "kista-mount"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional read-only FUSE snapshot mount for kista (--features mount)"
+
+[features]
+default = []
+mount = ["dep:fuser", "dep:kista-backend", "dep:kista-repo", "dep:thiserror"]
+
+[dependencies]
+fuser = { version = "0.14", default-features = false, features = ["libfuse"], optional = true }
+kista-backend = { workspace = true, optional = true }
+kista-repo = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }

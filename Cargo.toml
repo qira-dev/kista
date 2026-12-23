@@ -6,6 +6,8 @@ members = [
     "crates/kista-backend",
     "crates/kista-meta",
     "crates/kista-repo",
+    "crates/kista-serve",
+    "crates/kista-mount",
     "crates/kista-cli",
 ]
 
@@ -39,3 +41,5 @@ kista-chunker = { version = "0.1.0", path = "crates/kista-chunker" }
 kista-backend = { version = "0.1.0", path = "crates/kista-backend" }
 kista-meta = { version = "0.1.0", path = "crates/kista-meta" }
 kista-repo = { version = "0.1.0", path = "crates/kista-repo" }
+kista-serve = { version = "0.1.0", path = "crates/kista-serve" }
+kista-mount = { version = "0.1.0", path = "crates/kista-mount" }

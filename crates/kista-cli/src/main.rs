@@ -162,6 +162,30 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
     },
+    /// Mount a snapshot read-only via FUSE (--features mount).
+    #[cfg(feature = "mount")]
+    Mount {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        mountpoint: PathBuf,
+    },
+    /// Run the append-only HTTP repository server (--features serve-append).
+    #[cfg(feature = "serve-append")]
+    Serve {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        /// Env var holding bearer token for append role (default: KISTA_SERVE_TOKEN).
+        #[arg(long, default_value = "KISTA_SERVE_TOKEN")]
+        token_env: String,
+        /// Print a hardened systemd unit file and exit.
+        #[arg(long)]
+        print_systemd_unit: bool,
+    },
     /// Print binary version and JSON schema metadata.
     Version,
 }
@@ -840,6 +864,77 @@ fn main() -> ExitCode {
                 );
             }
             EXIT_OK
+        }
+        #[cfg(feature = "mount")]
+        Commands::Mount {
+            repo,
+            snapshot,
+            mountpoint,
+        } => {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(EXIT_AUTH_FAIL);
+                }
+            };
+            let backend = LocalBackend::new(repo);
+            let r = match Repository::open_with_passphrase(&backend, &pass) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(map_repo_err(&e));
+                }
+            };
+            match kista_mount::mount_snapshot_readonly(&r, &snapshot, &mountpoint) {
+                Ok(()) => EXIT_OK,
+                Err(e) => {
+                    eprintln!("error: mount failed: {e}");
+                    EXIT_FATAL
+                }
+            }
+        }
+        #[cfg(feature = "serve-append")]
+        Commands::Serve {
+            repo,
+            bind,
+            token_env,
+            print_systemd_unit,
+        } => {
+            if print_systemd_unit {
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "/usr/local/bin/kista".to_string());
+                println!(
+                    "{}",
+                    kista_serve::render_systemd_unit(&exe, &repo.display().to_string(), &bind)
+                );
+                return ExitCode::from(EXIT_OK);
+            }
+            let addr: std::net::SocketAddr = match bind.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("error: invalid --bind address '{bind}': {e}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            };
+            let token = match std::env::var(&token_env) {
+                Ok(t) if !t.is_empty() => t,
+                _ => {
+                    eprintln!("error: environment variable '{token_env}' is empty or unset");
+                    return ExitCode::from(EXIT_AUTH_FAIL);
+                }
+            };
+            let mut cfg = kista_serve::ServeConfig::localhost(repo, token);
+            cfg.bind_addr = addr;
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            match kista_serve::run_server(cfg, stop) {
+                Ok(()) => EXIT_OK,
+                Err(e) => {
+                    eprintln!("error: serve failed: {e}");
+                    EXIT_FATAL
+                }
+            }
         }
     };
 

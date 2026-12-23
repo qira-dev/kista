@@ -11,12 +11,20 @@ description = "Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted ba
 name = "kista"
 path = "src/main.rs"
 
+[features]
+default = []
+mount = ["dep:kista-mount", "kista-mount/mount"]
+serve-append = ["dep:kista-serve"]
+backend-webdav = ["kista-backend/backend-webdav"]
+
 [dependencies]
 clap.workspace = true
 kista-backend.workspace = true
 kista-crypto.workspace = true
 kista-meta.workspace = true
+kista-mount = { workspace = true, optional = true }
 kista-repo.workspace = true
+kista-serve = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

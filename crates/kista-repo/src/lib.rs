@@ -404,13 +404,13 @@ pub fn validate_trailer(trailer: &PackTrailer, trailer_offset: u64) -> Result<()
 
 // ==================== REPOSITORY HANDLE ====================
 
-#[derive(Clone)]
-struct ChunkLoc {
-    pack_id: [u8; 32],
-    offset: u64,
-    stored_len: u32,
-    plain_len: u32,
-    flags: u8,
+#[derive(Debug, Clone)]
+pub struct ChunkLoc {
+    pub pack_id: [u8; 32],
+    pub offset: u64,
+    pub stored_len: u32,
+    pub plain_len: u32,
+    pub flags: u8,
 }
 
 pub struct Repository<'a, B: StorageBackend> {
@@ -540,7 +540,38 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         &self.config
     }
 
-    fn load_index_map(&self) -> Result<BTreeMap<[u8; 32], ChunkLoc>, RepoError> {
+    /// Read, AEAD-decrypt, decompress, and BLAKE3-verify a single chunk by ID.
+    pub fn read_chunk_bytes(
+        &self,
+        chunk_id: &[u8; 32],
+        loc: &ChunkLoc,
+    ) -> Result<Vec<u8>, RepoError> {
+        let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
+        let env =
+            self.backend
+                .get_range(&pack_key(&loc.pack_id), loc.offset, loc.stored_len as usize)?;
+        let opened = open(
+            &chunk_key,
+            &self.config.repo_id,
+            BlobKind::Chunk,
+            chunk_id,
+            &env,
+        )?;
+        let plain = if opened.flags & FLAG_ZSTD != 0 {
+            decompress_exact(&opened.plaintext, loc.plain_len as usize)?
+        } else {
+            opened.plaintext
+        };
+        if blake3_hash(&plain) != *chunk_id {
+            return Err(RepoError::CorruptPack(format!(
+                "chunk hash mismatch for {}",
+                hex::encode(chunk_id)
+            )));
+        }
+        Ok(plain)
+    }
+
+    pub fn load_index_map(&self) -> Result<BTreeMap<[u8; 32], ChunkLoc>, RepoError> {
         let idx_key = self.master_key.derive_subkey(BlobKind::Index);
         let mut loaded: Vec<(i64, String, IndexFile)> = Vec::new();
         for key in self.backend.list("index/")? {

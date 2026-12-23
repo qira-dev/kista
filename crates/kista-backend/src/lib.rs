@@ -6,6 +6,8 @@ pub mod conformance;
 pub mod retry;
 pub mod s3;
 pub mod sftp;
+#[cfg(feature = "backend-webdav")]
+pub mod webdav;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

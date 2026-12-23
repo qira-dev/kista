@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "StorageBackend trait, atomic local backend, and in-memory test backend for kista"
 
+[features]
+default = []
+backend-webdav = []
+
 [dependencies]
 thiserror.workspace = true
 ureq.workspace = true
