@@ -119,7 +119,7 @@ impl SystemSshTransport {
             .arg("-p")
             .arg(self.config.port.to_string());
         if let Some(id) = &self.config.identity_file {
-            cmd.arg("-i").arg(id);
+            cmd.arg("-o").arg("IdentitiesOnly=yes").arg("-i").arg(id);
         }
         let target = if self.config.user.is_empty() {
             self.config.host.clone()
