@@ -36,10 +36,10 @@
 - [x] Shared `StorageBackend` conformance suite passing on `memory`, `local`, and mock `sftp` *(live MinIO/SSH container drop-packet stress runs deferred to `M5`)*
 
 ## Phase 4: Independent Optional Modules (`M4`)
-- [ ] `--features mount` (read-only FUSE via `fuser`, `EROFS`, `EIO`, `128 MiB` LRU cache, stable `u64` inodes)
-- [ ] `--features serve-append` (`127.0.0.1`, hex route regex, `403`/`409`, `206`/`416` Range, streaming `80 MiB`, constant-time token, graceful `SIGTERM`, systemd unit)
-- [ ] `--features backend-webdav` (XXE-free bounded XML, HTTPS default, `423`/`507`/`429` error mapping)
-- [ ] Verify independent feature builds (`--no-default-features`, solo flags, `--all-features`)
+- [x] `--features mount` (read-only FUSE via `fuser 0.16.0`, `EROFS`, `EIO`, `128 MiB` LRU cache, stable `u64` inodes)
+- [x] `--features serve-append` (`127.0.0.1`, hex route regex, `403`/`409`, `206`/`416` Range, streaming `80 MiB`, constant-time token, graceful `SIGTERM`, systemd unit)
+- [x] `--features backend-webdav` (XXE-free bounded XML, HTTPS default, `423`/`507`/`429` error mapping)
+- [x] Verify independent feature builds (`--no-default-features`, solo flags, `--all-features`) — CI run `51416705330` 13/13 green
 
 ## Phase 5: Dogfood, Cold DR & Release (`M5`–`M6`)
 - [ ] Dogfood on real USB `ext4` + remote backend inside `4 GiB` RAM ceiling
