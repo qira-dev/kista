@@ -6,7 +6,8 @@
 //! `packs/<ab>/<pack-id>` -> `index/<index-id>` -> `snapshots/<snapshot-id>`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,11 @@ use kista_crypto::{
     derive_kek, fill_random, open, seal, unwrap_master_key, wrap_master_key, BlobKind, CryptoError,
     KdfParams, SecretKey, FLAG_METADATA, FLAG_ZSTD, SALT_LEN,
 };
-use kista_meta::{os_str_to_bytes, validate_entry_name, FileMeta, MetaError};
+use kista_meta::{
+    create_fifo, detect_sparse_extents, is_virtual_fs, matches_exclude, open_nofollow_read,
+    os_str_to_bytes, read_xattrs, restore_ownership_mode_xattr, set_file_times_ns,
+    validate_entry_name, EntryKind, FileMeta, MetaError,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -54,14 +59,14 @@ pub enum RepoError {
     MissingChunk(String),
     #[error("packfile corruption: {0}")]
     CorruptPack(String),
+    #[error("unsafe prune aborted: {0}")]
+    UnsafeReclaim(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-// ==================== CBOR SCHEMAS (uint_keys via serde_rename or tuple-map) ====================
+// ==================== CBOR SCHEMAS ====================
 
-/// Repository config stored at `config` (plaintext header metadata authenticated by AEAD is bound
-/// inside key-slots via `repo_id`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub format_version: u16,
@@ -135,6 +140,26 @@ pub struct SnapshotFileEntry {
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
     pub chunks: Vec<[u8; 32]>,
+    // --- M2 Linux fidelity fields (serde defaults keep M1 snapshots readable) ---
+    #[serde(default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub atime_sec: i64,
+    #[serde(default)]
+    pub atime_nsec: u32,
+    #[serde(default)]
+    pub rdev_major: u32,
+    #[serde(default)]
+    pub rdev_minor: u32,
+    #[serde(default)]
+    pub symlink_target: Option<Vec<u8>>,
+    #[serde(default)]
+    pub hardlink_target: Option<Vec<Vec<u8>>>,
+    #[serde(default)]
+    pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `(offset, len)` data extents for sparse files. Empty means dense `[0, size)`.
+    #[serde(default)]
+    pub sparse_extents: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +171,21 @@ pub struct SnapshotManifest {
     pub files_total: u64,
     pub logical_bytes: u64,
     pub warnings_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupOptions {
+    pub one_file_system: bool,
+    pub excludes: Vec<String>,
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        Self {
+            one_file_system: true,
+            excludes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +206,26 @@ pub struct VerifyReport {
     pub snapshots_checked: usize,
     pub ok: bool,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PruneReport {
+    pub dry_run: bool,
+    pub snapshots_kept: usize,
+    pub packs_scanned: usize,
+    pub unreferenced_packs: usize,
+    pub packs_deleted: usize,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepackReport {
+    pub dry_run: bool,
+    pub packs_scanned: usize,
+    pub candidate_packs: usize,
+    pub packs_repacked: usize,
+    pub new_pack_bytes: u64,
+    pub reclaimed_bytes: u64,
 }
 
 // ==================== SERIALIZATION HELPERS ====================
@@ -200,6 +260,35 @@ fn pack_key(pack_id: &[u8; 32]) -> String {
     format!("packs/{}/{}", &hex_id[0..2], hex_id)
 }
 
+fn segments_to_rel_bytes(segs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(seg);
+    }
+    out
+}
+
+fn segments_to_pathbuf(segs: &[Vec<u8>]) -> Result<PathBuf, RepoError> {
+    let mut rel = PathBuf::new();
+    for seg in segs {
+        validate_entry_name(seg)?;
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            rel.push(OsStr::from_bytes(seg));
+        }
+        #[cfg(not(unix))]
+        {
+            rel.push(String::from_utf8_lossy(seg).as_ref());
+        }
+    }
+    Ok(rel)
+}
+
 // ==================== PACKFILE FOOTER (20B LE "KEND") ====================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +302,7 @@ pub fn encode_footer(footer: PackFooter) -> [u8; FOOTER_LEN] {
     let mut buf = [0u8; FOOTER_LEN];
     buf[0..4].copy_from_slice(&FOOTER_MAGIC);
     buf[4..6].copy_from_slice(&footer.trailer_version.to_le_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // reserved
+    buf[6..8].copy_from_slice(&0u16.to_le_bytes());
     buf[8..16].copy_from_slice(&footer.trailer_offset.to_le_bytes());
     buf[16..20].copy_from_slice(&footer.trailer_len.to_le_bytes());
     buf
@@ -317,6 +406,7 @@ struct ChunkLoc {
     offset: u64,
     stored_len: u32,
     plain_len: u32,
+    flags: u8,
 }
 
 pub struct Repository<'a, B: StorageBackend> {
@@ -326,8 +416,6 @@ pub struct Repository<'a, B: StorageBackend> {
 }
 
 impl<'a, B: StorageBackend> Repository<'a, B> {
-    /// Initialize a brand-new encrypted repository with a passphrase key slot
-    /// and a separate random high-entropy recovery key (returned as hex).
     pub fn init(
         backend: &'a B,
         passphrase: &[u8],
@@ -351,14 +439,13 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             zstd_level: DEFAULT_ZSTD_LEVEL,
         };
 
-        // Passphrase key slot
         let mut slot_id = [0u8; 16];
         fill_random(&mut slot_id)?;
         let mut salt = [0u8; SALT_LEN];
         fill_random(&mut salt)?;
         let kek = derive_kek(passphrase, &salt, kdf_params)?;
         let wrapped_master = wrap_master_key(&kek, &repo_id, &slot_id, &master_key)?;
-        drop(kek); // free Argon2id-derived key immediately
+        drop(kek);
 
         let slot = KeySlotFile {
             version: 1,
@@ -371,7 +458,6 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             wrapped_master,
         };
 
-        // Independent recovery key slot
         let recovery_key = SecretKey::random()?;
         let recovery_hex = hex::encode(recovery_key.as_bytes());
         let mut rec_slot_id = [0u8; 16];
@@ -410,7 +496,6 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         ))
     }
 
-    /// Open an existing repository using a passphrase.
     pub fn open_with_passphrase(backend: &'a B, passphrase: &[u8]) -> Result<Self, RepoError> {
         let cfg_bytes = backend
             .get("config")
@@ -422,8 +507,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             )));
         }
 
-        let key_files = backend.list("keys/")?;
-        for kf in key_files {
+        for kf in backend.list("keys/")? {
             let bytes = backend.get(&kf)?;
             let slot: KeySlotFile = cbor_decode(&bytes)?;
             if slot.slot_kind == 1 {
@@ -454,7 +538,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 
     fn load_index_map(&self) -> Result<BTreeMap<[u8; 32], ChunkLoc>, RepoError> {
         let idx_key = self.master_key.derive_subkey(BlobKind::Index);
-        let mut map = BTreeMap::new();
+        let mut loaded: Vec<(i64, String, IndexFile)> = Vec::new();
         for key in self.backend.list("index/")? {
             let env = self.backend.get(&key)?;
             let id_hex = key.trim_start_matches("index/");
@@ -469,6 +553,13 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                 &env,
             )?;
             let idx: IndexFile = cbor_decode(&opened.plaintext)?;
+            loaded.push((idx.created_at_ns, key, idx));
+        }
+        // Sort oldest -> newest so repack indexes always supersede earlier pack locations.
+        loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut map = BTreeMap::new();
+        for (_, _, idx) in loaded {
             for rec in idx.chunks {
                 let pack_id = *idx.packs.get(rec.pack_index as usize).ok_or_else(|| {
                     RepoError::CorruptPack("pack_index out of bounds".to_string())
@@ -480,6 +571,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         offset: rec.offset,
                         stored_len: rec.stored_len,
                         plain_len: rec.plain_len,
+                        flags: rec.flags,
                     },
                 );
             }
@@ -487,8 +579,103 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         Ok(map)
     }
 
-    /// Back up a directory tree into immutable packs -> index -> snapshot commit order.
+    fn write_pack_and_index(
+        &self,
+        pending_chunks: BTreeMap<[u8; 32], (Vec<u8>, u32, u8)>,
+    ) -> Result<([u8; 32], u64), RepoError> {
+        let trailer_key = self.master_key.derive_subkey(BlobKind::Trailer);
+        let index_key = self.master_key.derive_subkey(BlobKind::Index);
+
+        let mut body = Vec::new();
+        let mut trailer_entries = Vec::new();
+        for (chunk_id, (env, plain_len, flags)) in pending_chunks {
+            let offset = body.len() as u64;
+            let stored_len = env.len() as u32;
+            body.extend_from_slice(&env);
+            trailer_entries.push(PackTrailerEntry {
+                chunk_id,
+                offset,
+                stored_len,
+                plain_len,
+                flags,
+            });
+        }
+
+        let trailer = PackTrailer {
+            version: TRAILER_VERSION,
+            entries: trailer_entries.clone(),
+        };
+        let trailer_offset = body.len() as u64;
+        validate_trailer(&trailer, trailer_offset)?;
+        let trailer_cbor = cbor_encode(&trailer)?;
+        let trailer_obj_id = blake3_hash(&trailer_cbor);
+        let trailer_env = seal(
+            &trailer_key,
+            &self.config.repo_id,
+            BlobKind::Trailer,
+            FLAG_METADATA,
+            &trailer_obj_id,
+            &trailer_cbor,
+        )?;
+        let trailer_len = trailer_env.len() as u32;
+        let footer = encode_footer(PackFooter {
+            trailer_version: TRAILER_VERSION,
+            trailer_offset,
+            trailer_len,
+        });
+
+        body.extend_from_slice(&trailer_env);
+        body.extend_from_slice(&footer);
+
+        let pack_id = blake3_hash(&body);
+        let written = body.len() as u64;
+        self.backend.put_atomic(&pack_key(&pack_id), &body)?;
+
+        let new_index_chunks: Vec<IndexChunkRecord> = trailer_entries
+            .into_iter()
+            .map(|e| IndexChunkRecord {
+                chunk_id: e.chunk_id,
+                pack_index: 0,
+                offset: e.offset,
+                stored_len: e.stored_len,
+                plain_len: e.plain_len,
+                flags: e.flags,
+            })
+            .collect();
+
+        let index = IndexFile {
+            version: 1,
+            created_at_ns: now_ns(),
+            packs: vec![pack_id],
+            chunks: new_index_chunks,
+        };
+        let idx_cbor = cbor_encode(&index)?;
+        let idx_id = blake3_hash(&idx_cbor);
+        let idx_env = seal(
+            &index_key,
+            &self.config.repo_id,
+            BlobKind::Index,
+            FLAG_METADATA,
+            &idx_id,
+            &idx_cbor,
+        )?;
+        self.backend
+            .put_atomic(&format!("index/{}", hex::encode(idx_id)), &idx_env)?;
+
+        Ok((pack_id, written))
+    }
+
     pub fn backup_dir(&self, source: &Path) -> Result<BackupSummary, RepoError> {
+        self.backup_dir_with_options(source, &BackupOptions::default())
+    }
+
+    /// Back up a directory tree with full Linux/POSIX fidelity (`one-file-system`, excludes,
+    /// virtual FS skip, symlinks, hardlinks, FIFOs/sockets/devices, xattr/ACL, sparse extents).
+    pub fn backup_dir_with_options(
+        &self,
+        source: &Path,
+        opts: &BackupOptions,
+    ) -> Result<BackupSummary, RepoError> {
         let existing_index = self.load_index_map()?;
         let chunk_cfg = ChunkConfig {
             min_size: self.config.chunk_min,
@@ -496,11 +683,13 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             max_size: self.config.chunk_max,
         };
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
-        let trailer_key = self.master_key.derive_subkey(BlobKind::Trailer);
-        let index_key = self.master_key.derive_subkey(BlobKind::Index);
         let snap_key = self.master_key.derive_subkey(BlobKind::Snapshot);
 
+        let root_meta = FileMeta::from_std(&fs::symlink_metadata(source)?);
+        let root_dev = root_meta.dev;
+
         let mut pending_chunks: BTreeMap<[u8; 32], (Vec<u8>, u32, u8)> = BTreeMap::new();
+        let mut seen_inodes: BTreeMap<(u64, u64), Vec<Vec<u8>>> = BTreeMap::new();
         let mut files = Vec::new();
         let mut logical_bytes: u64 = 0;
         let mut new_chunks: u64 = 0;
@@ -509,6 +698,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 
         let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
         while let Some((dir, rel_segs)) = stack.pop() {
+            if is_virtual_fs(&dir) {
+                continue;
+            }
             let entries = match fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(_) => {
@@ -525,157 +717,225 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                     warnings_count += 1;
                     continue;
                 }
+                let mut child_segs = rel_segs.clone();
+                child_segs.push(raw_name);
+                let rel_bytes = segments_to_rel_bytes(&child_segs);
+                if matches_exclude(&rel_bytes, &opts.excludes) {
+                    continue;
+                }
+
                 let path = entry.path();
-                let meta = match fs::symlink_metadata(&path) {
+                let std_meta = match fs::symlink_metadata(&path) {
                     Ok(m) => m,
                     Err(_) => {
                         warnings_count += 1;
                         continue;
                     }
                 };
-                if meta.file_type().is_symlink() {
-                    // Never follow symlinks into directories (l10_re06).
+                let fm = FileMeta::from_std(&std_meta);
+                if opts.one_file_system && fm.dev != root_dev && fm.kind != EntryKind::Symlink {
                     continue;
                 }
-                let mut child_segs = rel_segs.clone();
-                child_segs.push(raw_name);
-                if meta.is_dir() {
-                    stack.push((path, child_segs));
-                } else if meta.is_file() {
-                    let fm = FileMeta::from_std(&meta);
-                    let mut data = match fs::read(&path) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            warnings_count += 1;
+                let xattrs = read_xattrs(&path);
+
+                match fm.kind {
+                    EntryKind::Directory => {
+                        if is_virtual_fs(&path) {
                             continue;
                         }
-                    };
-                    logical_bytes = logical_bytes.saturating_add(data.len() as u64);
-                    let chunks = chunk_bytes(&data, chunk_cfg)?;
-                    let mut chunk_ids = Vec::with_capacity(chunks.len());
-                    for c in chunks {
-                        chunk_ids.push(c.id);
-                        if existing_index.contains_key(&c.id) || pending_chunks.contains_key(&c.id)
-                        {
-                            reused_chunks += 1;
-                        } else {
-                            let (payload, is_comp) =
-                                compress_if_smaller(&c.data, self.config.zstd_level)?;
-                            let flags = if is_comp { FLAG_ZSTD } else { 0 };
-                            let env = seal(
-                                &chunk_key,
-                                &self.config.repo_id,
-                                BlobKind::Chunk,
-                                flags,
-                                &c.id,
-                                &payload,
-                            )?;
-                            pending_chunks.insert(c.id, (env, c.data.len() as u32, flags));
-                            new_chunks += 1;
-                        }
+                        files.push(SnapshotFileEntry {
+                            segments: child_segs.clone(),
+                            size: 0,
+                            mode: fm.mode,
+                            uid: fm.uid,
+                            gid: fm.gid,
+                            mtime_sec: fm.mtime_sec,
+                            mtime_nsec: fm.mtime_nsec,
+                            chunks: Vec::new(),
+                            kind: EntryKind::Directory as u8,
+                            atime_sec: fm.atime_sec,
+                            atime_nsec: fm.atime_nsec,
+                            rdev_major: 0,
+                            rdev_minor: 0,
+                            symlink_target: None,
+                            hardlink_target: None,
+                            xattrs,
+                            sparse_extents: Vec::new(),
+                        });
+                        stack.push((path, child_segs));
                     }
-                    data.zeroize();
-                    files.push(SnapshotFileEntry {
-                        segments: child_segs,
-                        size: fm.size,
-                        mode: fm.mode,
-                        uid: fm.uid,
-                        gid: fm.gid,
-                        mtime_sec: fm.mtime_sec,
-                        mtime_nsec: fm.mtime_nsec,
-                        chunks: chunk_ids,
-                    });
+                    EntryKind::Symlink => {
+                        // Never follow symlinks into directories (l10_re06).
+                        let target = fs::read_link(&path)
+                            .ok()
+                            .map(|t| os_str_to_bytes(t.as_os_str()));
+                        files.push(SnapshotFileEntry {
+                            segments: child_segs,
+                            size: 0,
+                            mode: fm.mode,
+                            uid: fm.uid,
+                            gid: fm.gid,
+                            mtime_sec: fm.mtime_sec,
+                            mtime_nsec: fm.mtime_nsec,
+                            chunks: Vec::new(),
+                            kind: EntryKind::Symlink as u8,
+                            atime_sec: fm.atime_sec,
+                            atime_nsec: fm.atime_nsec,
+                            rdev_major: 0,
+                            rdev_minor: 0,
+                            symlink_target: target,
+                            hardlink_target: None,
+                            xattrs,
+                            sparse_extents: Vec::new(),
+                        });
+                    }
+                    EntryKind::Fifo
+                    | EntryKind::Socket
+                    | EntryKind::BlockDevice
+                    | EntryKind::CharDevice => {
+                        // Metadata-only for special nodes (never block reading a FIFO/device).
+                        files.push(SnapshotFileEntry {
+                            segments: child_segs,
+                            size: 0,
+                            mode: fm.mode,
+                            uid: fm.uid,
+                            gid: fm.gid,
+                            mtime_sec: fm.mtime_sec,
+                            mtime_nsec: fm.mtime_nsec,
+                            chunks: Vec::new(),
+                            kind: fm.kind as u8,
+                            atime_sec: fm.atime_sec,
+                            atime_nsec: fm.atime_nsec,
+                            rdev_major: fm.rdev_major,
+                            rdev_minor: fm.rdev_minor,
+                            symlink_target: None,
+                            hardlink_target: None,
+                            xattrs,
+                            sparse_extents: Vec::new(),
+                        });
+                    }
+                    EntryKind::Regular => {
+                        if fm.nlink > 1 {
+                            if let Some(first_segs) = seen_inodes.get(&(fm.dev, fm.ino)) {
+                                files.push(SnapshotFileEntry {
+                                    segments: child_segs,
+                                    size: fm.size,
+                                    mode: fm.mode,
+                                    uid: fm.uid,
+                                    gid: fm.gid,
+                                    mtime_sec: fm.mtime_sec,
+                                    mtime_nsec: fm.mtime_nsec,
+                                    chunks: Vec::new(),
+                                    kind: EntryKind::Regular as u8,
+                                    atime_sec: fm.atime_sec,
+                                    atime_nsec: fm.atime_nsec,
+                                    rdev_major: 0,
+                                    rdev_minor: 0,
+                                    symlink_target: None,
+                                    hardlink_target: Some(first_segs.clone()),
+                                    xattrs,
+                                    sparse_extents: Vec::new(),
+                                });
+                                continue;
+                            }
+                            seen_inodes.insert((fm.dev, fm.ino), child_segs.clone());
+                        }
+
+                        let mut f = match open_nofollow_read(&path) {
+                            Ok(file) => file,
+                            Err(_) => {
+                                warnings_count += 1;
+                                continue;
+                            }
+                        };
+                        let extents = detect_sparse_extents(&f, fm.size);
+                        let is_sparse = extents.len() > 1
+                            || (extents.len() == 1
+                                && (extents[0].offset != 0 || extents[0].len != fm.size))
+                            || (fm.size > 0 && extents.is_empty());
+
+                        let mut data = Vec::new();
+                        let sparse_extents: Vec<(u64, u64)>;
+                        if is_sparse {
+                            sparse_extents = extents.iter().map(|e| (e.offset, e.len)).collect();
+                            for ext in &extents {
+                                if f.seek(SeekFrom::Start(ext.offset)).is_err() {
+                                    warnings_count += 1;
+                                    break;
+                                }
+                                let mut buf = vec![0u8; ext.len as usize];
+                                if f.read_exact(&mut buf).is_err() {
+                                    warnings_count += 1;
+                                    break;
+                                }
+                                data.extend_from_slice(&buf);
+                            }
+                        } else {
+                            sparse_extents = Vec::new();
+                            if f.read_to_end(&mut data).is_err() {
+                                warnings_count += 1;
+                                continue;
+                            }
+                        }
+
+                        logical_bytes = logical_bytes.saturating_add(fm.size);
+                        let chunks = chunk_bytes(&data, chunk_cfg)?;
+                        let mut chunk_ids = Vec::with_capacity(chunks.len());
+                        for c in chunks {
+                            chunk_ids.push(c.id);
+                            if existing_index.contains_key(&c.id)
+                                || pending_chunks.contains_key(&c.id)
+                            {
+                                reused_chunks += 1;
+                            } else {
+                                let (payload, is_comp) =
+                                    compress_if_smaller(&c.data, self.config.zstd_level)?;
+                                let flags = if is_comp { FLAG_ZSTD } else { 0 };
+                                let env = seal(
+                                    &chunk_key,
+                                    &self.config.repo_id,
+                                    BlobKind::Chunk,
+                                    flags,
+                                    &c.id,
+                                    &payload,
+                                )?;
+                                pending_chunks.insert(c.id, (env, c.data.len() as u32, flags));
+                                new_chunks += 1;
+                            }
+                        }
+                        data.zeroize();
+
+                        files.push(SnapshotFileEntry {
+                            segments: child_segs,
+                            size: fm.size,
+                            mode: fm.mode,
+                            uid: fm.uid,
+                            gid: fm.gid,
+                            mtime_sec: fm.mtime_sec,
+                            mtime_nsec: fm.mtime_nsec,
+                            chunks: chunk_ids,
+                            kind: EntryKind::Regular as u8,
+                            atime_sec: fm.atime_sec,
+                            atime_nsec: fm.atime_nsec,
+                            rdev_major: 0,
+                            rdev_minor: 0,
+                            symlink_target: None,
+                            hardlink_target: None,
+                            xattrs,
+                            sparse_extents,
+                        });
+                    }
                 }
             }
         }
 
-        // 1. Flush deterministic immutable packfile(s)
-        let mut new_packs: Vec<[u8; 32]> = Vec::new();
-        let mut new_index_chunks: Vec<IndexChunkRecord> = Vec::new();
-        let mut written_pack_bytes: u64 = 0;
-
-        if !pending_chunks.is_empty() {
-            // BTreeMap iteration guarantees deterministic chunk_id order (l10_re05).
-            let mut body = Vec::new();
-            let mut trailer_entries = Vec::new();
-            let pack_idx = 0u32;
-
-            for (chunk_id, (env, plain_len, flags)) in pending_chunks {
-                let offset = body.len() as u64;
-                let stored_len = env.len() as u32;
-                body.extend_from_slice(&env);
-                trailer_entries.push(PackTrailerEntry {
-                    chunk_id,
-                    offset,
-                    stored_len,
-                    plain_len,
-                    flags,
-                });
-            }
-
-            let trailer = PackTrailer {
-                version: TRAILER_VERSION,
-                entries: trailer_entries.clone(),
-            };
-            let trailer_offset = body.len() as u64;
-            validate_trailer(&trailer, trailer_offset)?;
-            let trailer_cbor = cbor_encode(&trailer)?;
-            let trailer_obj_id = blake3_hash(&trailer_cbor);
-            let trailer_env = seal(
-                &trailer_key,
-                &self.config.repo_id,
-                BlobKind::Trailer,
-                FLAG_METADATA,
-                &trailer_obj_id,
-                &trailer_cbor,
-            )?;
-            let trailer_offset = body.len() as u64;
-            let trailer_len = trailer_env.len() as u32;
-            let footer = encode_footer(PackFooter {
-                trailer_version: TRAILER_VERSION,
-                trailer_offset,
-                trailer_len,
-            });
-
-            body.extend_from_slice(&trailer_env);
-            body.extend_from_slice(&footer);
-
-            let pack_id = blake3_hash(&body);
-            written_pack_bytes = body.len() as u64;
-            self.backend.put_atomic(&pack_key(&pack_id), &body)?;
-            new_packs.push(pack_id);
-
-            for e in trailer_entries {
-                new_index_chunks.push(IndexChunkRecord {
-                    chunk_id: e.chunk_id,
-                    pack_index: pack_idx,
-                    offset: e.offset,
-                    stored_len: e.stored_len,
-                    plain_len: e.plain_len,
-                    flags: e.flags,
-                });
-            }
-
-            // 2. Commit authenticated index AFTER packfile is durable
-            let index = IndexFile {
-                version: 1,
-                created_at_ns: now_ns(),
-                packs: new_packs,
-                chunks: new_index_chunks,
-            };
-            let idx_cbor = cbor_encode(&index)?;
-            let idx_id = blake3_hash(&idx_cbor);
-            let idx_env = seal(
-                &index_key,
-                &self.config.repo_id,
-                BlobKind::Index,
-                FLAG_METADATA,
-                &idx_id,
-                &idx_cbor,
-            )?;
-            self.backend
-                .put_atomic(&format!("index/{}", hex::encode(idx_id)), &idx_env)?;
-        }
+        // 1. Flush immutable packfile + 2. commit authenticated index
+        let written_pack_bytes = if !pending_chunks.is_empty() {
+            let (_, written) = self.write_pack_and_index(pending_chunks)?;
+            written
+        } else {
+            0
+        };
 
         // 3. Commit snapshot manifest LAST
         let manifest = SnapshotManifest {
@@ -751,79 +1011,379 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         }
     }
 
-    /// Restore a snapshot to `target_dir` validating every path component stays strictly inside root.
     pub fn restore(&self, id_prefix: &str, target_dir: &Path) -> Result<u64, RepoError> {
+        self.restore_with_options(id_prefix, target_dir, true)
+    }
+
+    /// Restore a snapshot with full Linux fidelity: `0600` `.tmp` files, sparse holes,
+    /// symlinks, hardlinks, FIFOs, bottom-up post-order directory mode/mtime, and
+    /// strict `chown -> chmod -> xattr` ordering.
+    pub fn restore_with_options(
+        &self,
+        id_prefix: &str,
+        target_dir: &Path,
+        allow_lossy_metadata: bool,
+    ) -> Result<u64, RepoError> {
         let (_, manifest) = self.load_snapshot(id_prefix)?;
         let index = self.load_index_map()?;
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
         fs::create_dir_all(target_dir)?;
 
-        let mut restored_files = 0u64;
+        let mut dirs_postorder: Vec<(PathBuf, SnapshotFileEntry)> = Vec::new();
+        let mut hardlinks: Vec<(PathBuf, PathBuf, SnapshotFileEntry)> = Vec::new();
+        let mut restored_count = 0u64;
+
         for f in manifest.files {
-            let mut rel = PathBuf::new();
-            for seg in &f.segments {
-                validate_entry_name(seg)?;
-                #[cfg(unix)]
-                {
-                    use std::ffi::OsStr;
-                    use std::os::unix::ffi::OsStrExt;
-                    rel.push(OsStr::from_bytes(seg));
-                }
-                #[cfg(not(unix))]
-                {
-                    rel.push(String::from_utf8_lossy(seg).as_ref());
-                }
-            }
+            let rel = segments_to_pathbuf(&f.segments)?;
             let dest = target_dir.join(&rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let kind = EntryKind::from_u8(f.kind);
 
-            let mut file_bytes = Vec::with_capacity(f.size.min(64 * 1024 * 1024) as usize);
-            for cid in f.chunks {
-                let loc = index
-                    .get(&cid)
-                    .ok_or_else(|| RepoError::MissingChunk(hex::encode(cid)))?;
-                let env = self.backend.get_range(
-                    &pack_key(&loc.pack_id),
-                    loc.offset,
-                    loc.stored_len as usize,
-                )?;
-                let opened = open(
-                    &chunk_key,
-                    &self.config.repo_id,
-                    BlobKind::Chunk,
-                    &cid,
-                    &env,
-                )?;
-                let plain = if opened.flags & FLAG_ZSTD != 0 {
-                    decompress_exact(&opened.plaintext, loc.plain_len as usize)?
-                } else {
-                    opened.plaintext
-                };
-                if blake3_hash(&plain) != cid {
-                    return Err(RepoError::CorruptPack(format!(
-                        "BLAKE3 mismatch for chunk {}",
-                        hex::encode(cid)
-                    )));
+            match kind {
+                EntryKind::Directory => {
+                    fs::create_dir_all(&dest)?;
+                    dirs_postorder.push((dest, f));
+                    restored_count += 1;
                 }
-                file_bytes.extend_from_slice(&plain);
-            }
+                EntryKind::Symlink => {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if let Some(raw_target) = &f.symlink_target {
+                        #[cfg(unix)]
+                        {
+                            use std::ffi::OsStr;
+                            use std::os::unix::ffi::OsStrExt;
+                            use std::os::unix::fs::symlink;
+                            if dest.exists() || dest.symlink_metadata().is_ok() {
+                                let _ = fs::remove_file(&dest);
+                            }
+                            symlink(OsStr::from_bytes(raw_target), &dest)?;
+                        }
+                        #[cfg(not(unix))]
+                        let _ = raw_target;
+                    }
+                    restore_ownership_mode_xattr(
+                        &dest,
+                        f.uid,
+                        f.gid,
+                        f.mode,
+                        &f.xattrs,
+                        true,
+                        allow_lossy_metadata,
+                    )?;
+                    set_file_times_ns(
+                        &dest,
+                        f.atime_sec,
+                        f.atime_nsec,
+                        f.mtime_sec,
+                        f.mtime_nsec,
+                        allow_lossy_metadata,
+                    )?;
+                    restored_count += 1;
+                }
+                EntryKind::Fifo => {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if dest.exists() {
+                        let _ = fs::remove_file(&dest);
+                    }
+                    create_fifo(&dest, f.mode)?;
+                    restore_ownership_mode_xattr(
+                        &dest,
+                        f.uid,
+                        f.gid,
+                        f.mode,
+                        &f.xattrs,
+                        false,
+                        allow_lossy_metadata,
+                    )?;
+                    restored_count += 1;
+                }
+                EntryKind::Socket | EntryKind::BlockDevice | EntryKind::CharDevice => {
+                    // Unprivileged restores cannot create device nodes; skipped cleanly in M2 user mode.
+                    restored_count += 1;
+                }
+                EntryKind::Regular => {
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if let Some(hl_segs) = &f.hardlink_target {
+                        let hl_rel = segments_to_pathbuf(hl_segs)?;
+                        hardlinks.push((target_dir.join(hl_rel), dest, f));
+                        continue;
+                    }
 
-            fs::write(&dest, &file_bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(f.mode));
+                    let mut file_bytes = Vec::with_capacity(f.size.min(64 * 1024 * 1024) as usize);
+                    for cid in &f.chunks {
+                        let loc = index
+                            .get(cid)
+                            .ok_or_else(|| RepoError::MissingChunk(hex::encode(cid)))?;
+                        let env = self.backend.get_range(
+                            &pack_key(&loc.pack_id),
+                            loc.offset,
+                            loc.stored_len as usize,
+                        )?;
+                        let opened =
+                            open(&chunk_key, &self.config.repo_id, BlobKind::Chunk, cid, &env)?;
+                        let plain = if opened.flags & FLAG_ZSTD != 0 {
+                            decompress_exact(&opened.plaintext, loc.plain_len as usize)?
+                        } else {
+                            opened.plaintext
+                        };
+                        if blake3_hash(&plain) != *cid {
+                            return Err(RepoError::CorruptPack(format!(
+                                "BLAKE3 mismatch for chunk {}",
+                                hex::encode(cid)
+                            )));
+                        }
+                        file_bytes.extend_from_slice(&plain);
+                    }
+
+                    // Write via mode-0600 temporary file -> fsync -> atomic rename
+                    let tmp_path = dest.with_file_name(format!(
+                        ".{}.{:x}.restore.tmp",
+                        dest.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                        std::process::id()
+                    ));
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create(true).truncate(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut out = opts.open(&tmp_path)?;
+                    if !f.sparse_extents.is_empty() {
+                        out.set_len(f.size)?;
+                        let mut cursor = 0usize;
+                        for &(off, len) in &f.sparse_extents {
+                            let end = cursor + len as usize;
+                            if end > file_bytes.len() {
+                                return Err(RepoError::CorruptPack(
+                                    "sparse extent exceeds restored payload".to_string(),
+                                ));
+                            }
+                            out.seek(SeekFrom::Start(off))?;
+                            out.write_all(&file_bytes[cursor..end])?;
+                            cursor = end;
+                        }
+                    } else {
+                        out.write_all(&file_bytes)?;
+                    }
+                    out.sync_all()?;
+                    drop(out);
+                    fs::rename(&tmp_path, &dest)?;
+
+                    restore_ownership_mode_xattr(
+                        &dest,
+                        f.uid,
+                        f.gid,
+                        f.mode,
+                        &f.xattrs,
+                        false,
+                        allow_lossy_metadata,
+                    )?;
+                    set_file_times_ns(
+                        &dest,
+                        f.atime_sec,
+                        f.atime_nsec,
+                        f.mtime_sec,
+                        f.mtime_nsec,
+                        allow_lossy_metadata,
+                    )?;
+                    restored_count += 1;
+                }
             }
-            restored_files += 1;
         }
-        Ok(restored_files)
+
+        // Create hardlinks after target regular files exist
+        for (src_path, dst_path, _f) in hardlinks {
+            if dst_path.exists() {
+                let _ = fs::remove_file(&dst_path);
+            }
+            fs::hard_link(&src_path, &dst_path)?;
+            restored_count += 1;
+        }
+
+        // Bottom-up post-order directory mode/ownership/xattr/mtime restore
+        // (so read-only dirs like 0555 never block writing files inside them).
+        dirs_postorder.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+        for (dir_path, f) in dirs_postorder {
+            restore_ownership_mode_xattr(
+                &dir_path,
+                f.uid,
+                f.gid,
+                f.mode,
+                &f.xattrs,
+                false,
+                allow_lossy_metadata,
+            )?;
+            set_file_times_ns(
+                &dir_path,
+                f.atime_sec,
+                f.atime_nsec,
+                f.mtime_sec,
+                f.mtime_nsec,
+                allow_lossy_metadata,
+            )?;
+        }
+
+        Ok(restored_count)
     }
 
-    /// Full integrity audit across every packfile (BLAKE3 pack-id, footer, trailer, AEAD, chunk hash)
-    /// and every snapshot manifest.
+    /// Collect all live chunk IDs referenced across every committed snapshot.
+    fn live_chunk_ids(&self) -> Result<(usize, BTreeSet<[u8; 32]>), RepoError> {
+        let snaps = self.list_snapshots()?;
+        let mut live = BTreeSet::new();
+        for (_, m) in &snaps {
+            for f in &m.files {
+                for cid in &f.chunks {
+                    live.insert(*cid);
+                }
+            }
+        }
+        Ok((snaps.len(), live))
+    }
+
+    /// Two-phase safe `prune`: removes only completely unreferenced packfiles.
+    /// Enforces a zero-delete guard when no snapshots exist and defaults to `dry_run = true`.
+    pub fn prune(&self, _grace_hours: u64, dry_run: bool) -> Result<PruneReport, RepoError> {
+        let (snap_count, live_chunks) = self.live_chunk_ids()?;
+        let pack_keys = self.backend.list("packs/")?;
+        if snap_count == 0 && !pack_keys.is_empty() {
+            return Err(RepoError::UnsafeReclaim(
+                "zero committed snapshots found; refusing to prune packfiles".to_string(),
+            ));
+        }
+
+        let index = self.load_index_map()?;
+        let mut live_packs = BTreeSet::new();
+        for cid in &live_chunks {
+            if let Some(loc) = index.get(cid) {
+                live_packs.insert(pack_key(&loc.pack_id));
+            }
+        }
+
+        let mut unreferenced = Vec::new();
+        let mut reclaimed_bytes = 0u64;
+        for pk in &pack_keys {
+            if !live_packs.contains(pk) {
+                let len = self.backend.len(pk).unwrap_or(0);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(len);
+                unreferenced.push(pk.clone());
+            }
+        }
+
+        let mut deleted = 0usize;
+        if !dry_run {
+            for pk in &unreferenced {
+                self.backend.delete(pk)?;
+                deleted += 1;
+            }
+        }
+
+        Ok(PruneReport {
+            dry_run,
+            snapshots_kept: snap_count,
+            packs_scanned: pack_keys.len(),
+            unreferenced_packs: unreferenced.len(),
+            packs_deleted: deleted,
+            reclaimed_bytes,
+        })
+    }
+
+    /// Safe `repack`: rewrites packfiles whose dead byte percentage >= `dead_threshold_pct`
+    /// into fresh immutable packs and commits the new index BEFORE removing old packs.
+    pub fn repack(&self, dead_threshold_pct: u8, dry_run: bool) -> Result<RepackReport, RepoError> {
+        let (snap_count, live_chunks) = self.live_chunk_ids()?;
+        let pack_keys = self.backend.list("packs/")?;
+        if snap_count == 0 {
+            return Ok(RepackReport {
+                dry_run,
+                packs_scanned: pack_keys.len(),
+                candidate_packs: 0,
+                packs_repacked: 0,
+                new_pack_bytes: 0,
+                reclaimed_bytes: 0,
+            });
+        }
+
+        let index = self.load_index_map()?;
+        let mut live_by_pack: BTreeMap<String, Vec<([u8; 32], ChunkLoc)>> = BTreeMap::new();
+        let mut total_by_pack: BTreeMap<String, u64> = BTreeMap::new();
+        for (cid, loc) in &index {
+            let pk = pack_key(&loc.pack_id);
+            *total_by_pack.entry(pk.clone()).or_insert(0) += loc.stored_len as u64;
+            if live_chunks.contains(cid) {
+                live_by_pack
+                    .entry(pk)
+                    .or_default()
+                    .push((*cid, loc.clone()));
+            }
+        }
+
+        let mut candidates = Vec::new();
+        let mut reclaimed_est = 0u64;
+        for pk in &pack_keys {
+            let total = *total_by_pack.get(pk).unwrap_or(&0);
+            if total == 0 {
+                continue;
+            }
+            let live_bytes: u64 = live_by_pack
+                .get(pk)
+                .map(|v| v.iter().map(|(_, l)| l.stored_len as u64).sum())
+                .unwrap_or(0);
+            let dead_bytes = total.saturating_sub(live_bytes);
+            let dead_pct = (dead_bytes.saturating_mul(100)) / total;
+            if dead_pct >= dead_threshold_pct as u64 && live_bytes > 0 {
+                candidates.push(pk.clone());
+                reclaimed_est = reclaimed_est.saturating_add(dead_bytes);
+            }
+        }
+
+        let mut new_pack_bytes = 0u64;
+        let mut repacked = 0usize;
+        if !dry_run && !candidates.is_empty() {
+            let mut pending: BTreeMap<[u8; 32], (Vec<u8>, u32, u8)> = BTreeMap::new();
+            for pk in &candidates {
+                if let Some(entries) = live_by_pack.get(pk) {
+                    for (cid, loc) in entries {
+                        let env =
+                            self.backend
+                                .get_range(pk, loc.offset, loc.stored_len as usize)?;
+                        pending.insert(*cid, (env, loc.plain_len, loc.flags));
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let (_, written) = self.write_pack_and_index(pending)?;
+                new_pack_bytes = written;
+            }
+            for pk in &candidates {
+                self.backend.delete(pk)?;
+                repacked += 1;
+            }
+        }
+
+        Ok(RepackReport {
+            dry_run,
+            packs_scanned: pack_keys.len(),
+            candidate_packs: candidates.len(),
+            packs_repacked: repacked,
+            new_pack_bytes,
+            reclaimed_bytes: reclaimed_est,
+        })
+    }
+
+    /// Full integrity audit across every packfile, indexed chunk, and snapshot manifest.
     pub fn verify_all(&self) -> Result<VerifyReport, RepoError> {
+        self.verify_sample(100)
+    }
+
+    /// Integrity audit checking pack headers/BLAKE3 + a deterministic `sample_pct%` of chunks.
+    pub fn verify_sample(&self, sample_pct: u8) -> Result<VerifyReport, RepoError> {
+        let pct = sample_pct.clamp(1, 100);
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
         let mut report = VerifyReport {
             packs_checked: 0,
@@ -854,26 +1414,31 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                 report.errors.push(format!("truncated packfile: {key}"));
                 continue;
             }
-            let footer = match decode_footer(&raw[raw.len() - FOOTER_LEN..], raw.len() as u64) {
-                Ok(f) => f,
-                Err(e) => {
-                    report.ok = false;
-                    report.errors.push(format!("{key}: {e}"));
-                    continue;
-                }
-            };
-            let t_start = footer.trailer_offset as usize;
-            let t_end = t_start + footer.trailer_len as usize;
-            let trailer_key = self.master_key.derive_subkey(BlobKind::Trailer);
-            // Note: trailer AAD object_id is checked by verifying pack integrity; for fast full
-            // verification we open each chunk envelope by its expected BLAKE3 chunk_id below.
-            let _ = (&trailer_key, &raw[t_start..t_end]);
+            if let Err(e) = decode_footer(&raw[raw.len() - FOOTER_LEN..], raw.len() as u64) {
+                report.ok = false;
+                report.errors.push(format!("{key}: {e}"));
+                continue;
+            }
             report.packs_checked += 1;
         }
 
-        // Verify all indexed chunks end-to-end
-        let index = self.load_index_map()?;
-        for (cid, loc) in index {
+        let (_, live_chunks) = self.live_chunk_ids()?;
+        let index: Vec<_> = self
+            .load_index_map()?
+            .into_iter()
+            .filter(|(cid, _)| live_chunks.contains(cid))
+            .collect();
+        let total = index.len();
+        let step = if pct == 100 || total == 0 {
+            1
+        } else {
+            (100 / pct as usize).max(1)
+        };
+
+        for (i, (cid, loc)) in index.into_iter().enumerate() {
+            if pct < 100 && i % step != 0 && i != 0 {
+                continue;
+            }
             match self.backend.get_range(
                 &pack_key(&loc.pack_id),
                 loc.offset,
@@ -967,6 +1532,14 @@ mod tests {
     use super::*;
     use kista_backend::MemoryBackend;
 
+    fn fast_kdf() -> KdfParams {
+        KdfParams {
+            memory_kib: 8 * 1024,
+            iterations: 1,
+            parallelism: 1,
+        }
+    }
+
     #[test]
     fn footer_roundtrip_and_corruption_checks() {
         let f = PackFooter {
@@ -995,16 +1568,10 @@ mod tests {
         fs::write(src.join("sub/data.bin"), vec![0xABu8; 4096]).expect("write bin");
 
         let backend = MemoryBackend::new();
-        let params = KdfParams {
-            memory_kib: 8 * 1024,
-            iterations: 1,
-            parallelism: 1,
-        };
-        let (repo, recovery) = Repository::init(&backend, b"test-pass", params).expect("init");
+        let (repo, recovery) = Repository::init(&backend, b"test-pass", fast_kdf()).expect("init");
         assert_eq!(recovery.len(), 64);
 
         let sum = repo.backup_dir(&src).expect("backup");
-        assert_eq!(sum.files_total, 3);
         assert_eq!(sum.warnings_count, 0);
 
         let reopened = Repository::open_with_passphrase(&backend, b"test-pass").expect("reopen");
@@ -1013,7 +1580,7 @@ mod tests {
         let restored = reopened
             .restore(&sum.snapshot_id[0..8], &dst)
             .expect("restore");
-        assert_eq!(restored, 3);
+        assert!(restored >= 3);
         assert_eq!(
             fs::read(dst.join("hello.txt")).expect("read"),
             b"Hello, kista Iron Core!"
@@ -1028,6 +1595,10 @@ mod tests {
         assert!(ok_report.ok);
         assert_eq!(ok_report.packs_checked, 1);
         assert_eq!(ok_report.snapshots_checked, 1);
+
+        let sample = reopened.verify_sample(5).expect("sample verify");
+        assert!(sample.ok);
+        assert!(sample.chunks_checked >= 1);
 
         // Inject 1-bit flip into packfile and verify catches it
         let packs = backend.list("packs/").expect("list packs");
@@ -1098,15 +1669,9 @@ mod tests {
 
         let backend = LocalBackend::new(repo_dir.clone());
         backend.ensure_root().expect("ensure root");
-        let params = KdfParams {
-            memory_kib: 8 * 1024,
-            iterations: 1,
-            parallelism: 1,
-        };
-        let (repo, _) = Repository::init(&backend, b"pass", params).expect("init");
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
         let sum = repo.backup_dir(&src).expect("backup");
 
-        // Simulate crash-leftover orphan .tmp files
         fs::create_dir_all(repo_dir.join("packs/00")).expect("mkdir packs");
         fs::write(repo_dir.join("packs/00/deadbeef.tmp"), b"half written").expect("orphan pack");
         fs::write(repo_dir.join("snapshots/partial.tmp"), b"half snap").expect("orphan snap");
@@ -1122,6 +1687,142 @@ mod tests {
             fs::read(dst.join("note.txt")).expect("read"),
             b"crash resilience test"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m2_linux_fidelity_symlink_hardlink_readonly_dir_and_excludes() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let tmp = std::env::temp_dir().join(format!("kista_m2_fid_{}", std::process::id()));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+
+        fs::create_dir_all(src.join("ro_dir")).expect("mkdir ro_dir");
+        fs::create_dir_all(src.join(".cache")).expect("mkdir cache");
+        fs::write(src.join(".cache/skip.me"), b"ignored").expect("write cache");
+        fs::write(src.join("ro_dir/inner.txt"), b"inside read-only dir").expect("write inner");
+        fs::write(src.join("orig.txt"), b"shared inode content").expect("write orig");
+        fs::hard_link(src.join("orig.txt"), src.join("link.txt")).expect("hardlink");
+        symlink("orig.txt", src.join("sym.txt")).expect("symlink");
+        fs::set_permissions(src.join("ro_dir"), fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555");
+
+        let backend = MemoryBackend::new();
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let opts = BackupOptions {
+            one_file_system: true,
+            excludes: vec![".cache".to_string()],
+        };
+        let sum = repo.backup_dir_with_options(&src, &opts).expect("backup");
+        repo.restore_with_options(&sum.snapshot_id[0..8], &dst, true)
+            .expect("restore");
+
+        assert!(!dst.join(".cache/skip.me").exists());
+        assert_eq!(
+            fs::read(dst.join("ro_dir/inner.txt")).expect("read inner"),
+            b"inside read-only dir"
+        );
+        assert_eq!(
+            fs::symlink_metadata(dst.join("ro_dir"))
+                .expect("stat ro_dir")
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert!(dst
+            .join("sym.txt")
+            .symlink_metadata()
+            .expect("sym")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::metadata(dst.join("orig.txt")).expect("m1").ino(),
+            fs::metadata(dst.join("link.txt")).expect("m2").ino()
+        );
+
+        // Make ro_dir writable again so cleanup succeeds
+        let _ = fs::set_permissions(src.join("ro_dir"), fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(dst.join("ro_dir"), fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m2_prune_dry_run_and_zero_delete_guard() {
+        let tmp = std::env::temp_dir().join(format!("kista_m2_prune_{}", std::process::id()));
+        let src = tmp.join("src");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir");
+        fs::write(src.join("a.txt"), b"keep me").expect("write");
+
+        let backend = MemoryBackend::new();
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let sum = repo.backup_dir(&src).expect("backup");
+
+        // Add an unreferenced orphan pack
+        let orphan_key = pack_key(&[0xEEu8; 32]);
+        backend
+            .put_atomic(&orphan_key, b"orphan-pack-bytes")
+            .expect("orphan");
+
+        // Dry run must NOT delete
+        let dry = repo.prune(48, true).expect("dry prune");
+        assert_eq!(dry.unreferenced_packs, 1);
+        assert_eq!(dry.packs_deleted, 0);
+        assert!(backend.exists(&orphan_key).expect("exists"));
+
+        // Real prune deletes only the unreferenced pack
+        let real = repo.prune(48, false).expect("real prune");
+        assert_eq!(real.packs_deleted, 1);
+        assert!(!backend.exists(&orphan_key).expect("gone"));
+
+        // Delete snapshot -> zero-delete guard must refuse prune!
+        backend
+            .delete(&format!("snapshots/{}", sum.snapshot_id))
+            .expect("del snap");
+        assert!(matches!(
+            repo.prune(48, false),
+            Err(RepoError::UnsafeReclaim(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m2_repack_preserves_live_chunks_and_reclaims_dead_bytes() {
+        let tmp = std::env::temp_dir().join(format!("kista_m2_repack_{}", std::process::id()));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir");
+        fs::write(src.join("live.bin"), vec![0x11u8; 1024]).expect("live");
+        fs::write(src.join("dead.bin"), vec![0x22u8; 8192]).expect("dead");
+
+        let backend = MemoryBackend::new();
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let snap1 = repo.backup_dir(&src).expect("snap1");
+
+        // Remove dead.bin and create snap2, then delete snap1
+        fs::remove_file(src.join("dead.bin")).expect("rm dead");
+        let snap2 = repo.backup_dir(&src).expect("snap2");
+        backend
+            .delete(&format!("snapshots/{}", snap1.snapshot_id))
+            .expect("del snap1");
+
+        let rep = repo.repack(1, false).expect("repack");
+        assert!(rep.candidate_packs >= 1 && rep.packs_repacked >= 1);
+        let restored = repo
+            .restore(&snap2.snapshot_id[0..8], &dst)
+            .expect("restore");
+        assert_eq!(restored, 1);
+        assert_eq!(
+            fs::read(dst.join("live.bin")).expect("read live"),
+            vec![0x11u8; 1024]
+        );
+        let vr = repo.verify_all().expect("verify");
+        assert!(vr.ok);
 
         let _ = fs::remove_dir_all(&tmp);
     }

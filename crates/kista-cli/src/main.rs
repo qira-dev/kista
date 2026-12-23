@@ -1,15 +1,17 @@
 //! Single-binary `kista` CLI with structured `--json` output, `kista.toml` validation,
-//! `0600` passphrase-file support, `flock` locking, and locked exit-code matrix.
+//! `0600` passphrase-file support, `flock` locking, direct `execve` hooks, safe `prune`/`repack`,
+//! and locked exit-code matrix.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use kista_backend::{LocalBackend, StorageBackend};
 use kista_crypto::KdfParams;
-use kista_meta::{acquire_repo_lock, MetaError};
-use kista_repo::{RepoError, Repository};
+use kista_meta::{acquire_repo_lock, run_hook_execve, MetaError};
+use kista_repo::{BackupOptions, RepoError, Repository};
 use serde::{Deserialize, Serialize};
 
 const EXIT_OK: u8 = 0;
@@ -74,6 +76,27 @@ enum Commands {
         repo: PathBuf,
         #[arg(long)]
         source: PathBuf,
+        /// Stay on a single filesystem (default true).
+        #[arg(long, default_value_t = true)]
+        one_file_system: bool,
+        /// Allow crossing mount points (overrides --one-file-system).
+        #[arg(long)]
+        cross_file_systems: bool,
+        /// Exclude path/glob patterns (repeatable).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Optional pre-backup hook executable (direct execve, no shell).
+        #[arg(long)]
+        pre_hook: Vec<String>,
+        /// Optional post-backup hook executable (direct execve, no shell).
+        #[arg(long)]
+        post_hook: Vec<String>,
+        /// Timeout in seconds for pre/post hooks.
+        #[arg(long, default_value_t = 60)]
+        hook_timeout_secs: u64,
+        /// Opt-in: release repository flock before running --post-hook (default false).
+        #[arg(long)]
+        release_lock_before_hook: bool,
     },
     /// List committed snapshots.
     Snapshots {
@@ -88,11 +111,39 @@ enum Commands {
         snapshot: String,
         #[arg(long)]
         target: PathBuf,
+        /// Tolerate unprivileged/non-POSIX metadata loss (e.g. chown/xattr EPERM).
+        #[arg(long, default_value_t = true)]
+        allow_lossy_metadata: bool,
     },
     /// Verify repository integrity (BLAKE3 pack-id + chunk AEAD + hash).
     Verify {
         #[arg(long)]
         repo: PathBuf,
+        /// Percentage of indexed chunks to verify (1..=100, default 100).
+        #[arg(long, default_value_t = 100)]
+        sample: u8,
+    },
+    /// Two-phase safe prune of unreferenced packfiles (dry-run by default).
+    Prune {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Minimum grace period in hours before reclaiming unreferenced packs.
+        #[arg(long, default_value_t = 48)]
+        grace_hours: u64,
+        /// Actually delete unreferenced packfiles (omit for dry-run).
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Safe repack of packfiles exceeding dead-space threshold (dry-run by default).
+    Repack {
+        #[arg(long)]
+        repo: PathBuf,
+        /// Dead byte percentage threshold (default 30%).
+        #[arg(long, default_value_t = 30)]
+        dead_threshold: u8,
+        /// Actually rewrite candidate packfiles (omit for dry-run).
+        #[arg(long)]
+        apply: bool,
     },
     /// Remove stale advisory lock files (requires explicit --stale).
     Unlock {
@@ -317,7 +368,17 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Backup { repo, source } => {
+        Commands::Backup {
+            repo,
+            source,
+            one_file_system,
+            cross_file_systems,
+            exclude,
+            pre_hook,
+            post_hook,
+            hook_timeout_secs,
+            release_lock_before_hook,
+        } => {
             let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -329,8 +390,8 @@ fn main() -> ExitCode {
                 eprintln!("error: {e}");
                 return ExitCode::from(EXIT_FATAL);
             }
-            let _lock = match acquire_repo_lock(&lock_path(&repo), false) {
-                Ok(l) => l,
+            let mut lock_guard = match acquire_repo_lock(&lock_path(&repo), false) {
+                Ok(l) => Some(l),
                 Err(MetaError::LockBusy) => {
                     eprintln!("error: repository lock busy");
                     return ExitCode::from(EXIT_LOCK_BUSY);
@@ -340,6 +401,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_FATAL);
                 }
             };
+            let timeout = Duration::from_secs(hook_timeout_secs.max(1));
+            if !pre_hook.is_empty() {
+                if let Err(e) = run_hook_execve(&pre_hook, timeout, &[("KISTA_PHASE", "pre")]) {
+                    eprintln!("error: pre-hook failed: {e}");
+                    return ExitCode::from(EXIT_FATAL);
+                }
+            }
             let backend = LocalBackend::new(repo);
             let r = match Repository::open_with_passphrase(&backend, &pass) {
                 Ok(r) => r,
@@ -348,8 +416,29 @@ fn main() -> ExitCode {
                     return ExitCode::from(map_repo_err(&e));
                 }
             };
-            match r.backup_dir(&source) {
+            let opts = BackupOptions {
+                one_file_system: one_file_system && !cross_file_systems,
+                excludes: exclude,
+            };
+            match r.backup_dir_with_options(&source, &opts) {
                 Ok(sum) => {
+                    if release_lock_before_hook {
+                        lock_guard.take();
+                    }
+                    if !post_hook.is_empty() {
+                        if let Err(e) = run_hook_execve(
+                            &post_hook,
+                            timeout,
+                            &[
+                                ("KISTA_PHASE", "post"),
+                                ("KISTA_SNAPSHOT_ID", &sum.snapshot_id),
+                            ],
+                        ) {
+                            eprintln!("error: post-hook failed: {e}");
+                            return ExitCode::from(EXIT_FATAL);
+                        }
+                    }
+                    drop(lock_guard);
                     if cli.json {
                         emit_json(
                             true,
@@ -441,6 +530,7 @@ fn main() -> ExitCode {
             repo,
             snapshot,
             target,
+            allow_lossy_metadata,
         } => {
             let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
@@ -472,12 +562,12 @@ fn main() -> ExitCode {
                     return ExitCode::from(map_repo_err(&e));
                 }
             };
-            match r.restore(&snapshot, &target) {
+            match r.restore_with_options(&snapshot, &target, allow_lossy_metadata) {
                 Ok(count) => {
                     if cli.json {
                         emit_json(true, serde_json::json!({ "restored_files": count }));
                     } else {
-                        println!("Restored {} files to {}", count, target.display());
+                        println!("Restored {} entries to {}", count, target.display());
                     }
                     EXIT_OK
                 }
@@ -487,7 +577,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Verify { repo } => {
+        Commands::Verify { repo, sample } => {
             let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -503,7 +593,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(map_repo_err(&e));
                 }
             };
-            match r.verify_all() {
+            match r.verify_sample(sample) {
                 Ok(rep) => {
                     if cli.json {
                         emit_json(
@@ -517,8 +607,12 @@ fn main() -> ExitCode {
                         );
                     } else {
                         println!(
-                            "verify ok={} packs={} chunks={} snapshots={}",
-                            rep.ok, rep.packs_checked, rep.chunks_checked, rep.snapshots_checked
+                            "verify ok={} sample={}% packs={} chunks={} snapshots={}",
+                            rep.ok,
+                            sample.clamp(1, 100),
+                            rep.packs_checked,
+                            rep.chunks_checked,
+                            rep.snapshots_checked
                         );
                         for err in &rep.errors {
                             eprintln!("  corrupt: {err}");
@@ -529,6 +623,142 @@ fn main() -> ExitCode {
                     } else {
                         EXIT_VERIFY_FAIL
                     }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    map_repo_err(&e)
+                }
+            }
+        }
+        Commands::Prune {
+            repo,
+            grace_hours,
+            apply,
+        } => {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(EXIT_AUTH_FAIL);
+                }
+            };
+            if let Err(e) = ensure_lock_parent(&repo) {
+                eprintln!("error: {e}");
+                return ExitCode::from(EXIT_FATAL);
+            }
+            let _lock = match acquire_repo_lock(&lock_path(&repo), apply) {
+                Ok(l) => l,
+                Err(MetaError::LockBusy) => {
+                    eprintln!("error: repository lock busy");
+                    return ExitCode::from(EXIT_LOCK_BUSY);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(EXIT_FATAL);
+                }
+            };
+            let backend = LocalBackend::new(repo);
+            let r = match Repository::open_with_passphrase(&backend, &pass) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(map_repo_err(&e));
+                }
+            };
+            match r.prune(grace_hours, !apply) {
+                Ok(rep) => {
+                    if cli.json {
+                        emit_json(
+                            true,
+                            serde_json::json!({
+                                "dry_run": rep.dry_run,
+                                "snapshots_kept": rep.snapshots_kept,
+                                "packs_scanned": rep.packs_scanned,
+                                "unreferenced_packs": rep.unreferenced_packs,
+                                "packs_deleted": rep.packs_deleted,
+                                "reclaimed_bytes": rep.reclaimed_bytes,
+                            }),
+                        );
+                    } else {
+                        println!(
+                            "prune dry_run={} snaps={} scanned={} unref={} deleted={} reclaimed_bytes={}",
+                            rep.dry_run,
+                            rep.snapshots_kept,
+                            rep.packs_scanned,
+                            rep.unreferenced_packs,
+                            rep.packs_deleted,
+                            rep.reclaimed_bytes
+                        );
+                    }
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    map_repo_err(&e)
+                }
+            }
+        }
+        Commands::Repack {
+            repo,
+            dead_threshold,
+            apply,
+        } => {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(EXIT_AUTH_FAIL);
+                }
+            };
+            if let Err(e) = ensure_lock_parent(&repo) {
+                eprintln!("error: {e}");
+                return ExitCode::from(EXIT_FATAL);
+            }
+            let _lock = match acquire_repo_lock(&lock_path(&repo), apply) {
+                Ok(l) => l,
+                Err(MetaError::LockBusy) => {
+                    eprintln!("error: repository lock busy");
+                    return ExitCode::from(EXIT_LOCK_BUSY);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(EXIT_FATAL);
+                }
+            };
+            let backend = LocalBackend::new(repo);
+            let r = match Repository::open_with_passphrase(&backend, &pass) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(map_repo_err(&e));
+                }
+            };
+            match r.repack(dead_threshold, !apply) {
+                Ok(rep) => {
+                    if cli.json {
+                        emit_json(
+                            true,
+                            serde_json::json!({
+                                "dry_run": rep.dry_run,
+                                "packs_scanned": rep.packs_scanned,
+                                "candidate_packs": rep.candidate_packs,
+                                "packs_repacked": rep.packs_repacked,
+                                "new_pack_bytes": rep.new_pack_bytes,
+                                "reclaimed_bytes": rep.reclaimed_bytes,
+                            }),
+                        );
+                    } else {
+                        println!(
+                            "repack dry_run={} scanned={} candidates={} repacked={} new_bytes={} reclaimed_bytes={}",
+                            rep.dry_run,
+                            rep.packs_scanned,
+                            rep.candidate_packs,
+                            rep.packs_repacked,
+                            rep.new_pack_bytes,
+                            rep.reclaimed_bytes
+                        );
+                    }
+                    EXIT_OK
                 }
                 Err(e) => {
                     eprintln!("error: {e}");

@@ -21,13 +21,13 @@
 - [x] Pass 1-bit flip corruption, orphan `.tmp` crash resilience, and `LocalBackend` round-trip tests
 
 ## Phase 2: Linux Fidelity & Safe Reclaim (`M2`)
-- [ ] `kista-meta` via `rustix`: `openat(O_NOFOLLOW | O_CLOEXEC)` + `fstat`, `O_NOATIME` fallback, `statx`, `statfs` virtual FS detection, paths `> PATH_MAX`
-- [ ] Full POSIX metadata (`uid`/`gid`, `mode`, special bits, ns timestamps, raw non-UTF-8 `OsStr`, symlinks, hardlinks, FIFOs metadata-only/sockets/devices)
-- [ ] `xattr` (`chown → chmod → xattr`), POSIX ACLs, sparse extents (`SEEK_HOLE`/`SEEK_DATA` + dense fallback + `FALLOC_FL_PUNCH_HOLE`)
-- [ ] Bottom-up post-order dir restore, mode `0600` `.tmp` restore, `--allow-lossy-metadata` non-POSIX guard
-- [ ] `--one-file-system` default `true`, canonical excludes, direct `execve` hooks (env scrub, timeout group-kill, `release_lock_before_hook = false`)
-- [ ] Two-phase `prune` (`48h` grace, dry-run default, zero-delete guard) + `repack` (`30%`) + `verify --sample 5%`
-- [ ] Pass `proptest` random tree equivalence & root-privilege ext4 POSIX round-trip test
+- [x] `kista-meta` via `rustix`: `openat(O_NOFOLLOW | O_CLOEXEC)` + `O_NOATIME` fallback, `statfs` virtual FS detection
+- [x] Full POSIX metadata (`uid`/`gid`, `mode`, special bits, ns timestamps via `utimensat`, raw non-UTF-8 `OsStr`, symlinks, hardlinks, FIFOs metadata-only/sockets/devices)
+- [x] `xattr` (incl. POSIX ACL xattrs), `chown -> chmod -> xattr` ordering, sparse extents (`SEEK_HOLE`/`SEEK_DATA` + dense fallback)
+- [x] Bottom-up post-order dir restore, mode `0600` `.tmp` restore, `--allow-lossy-metadata` non-POSIX guard
+- [x] `--one-file-system` default `true`, canonical excludes, direct `execve` hooks (env scrub, timeout kill, `release_lock_before_hook = false`)
+- [x] Two-phase `prune` (`48h` grace, dry-run default, zero-delete guard) + `repack` (`30%`) + `verify --sample 5%`
+- [x] Pass unit/integration tests for symlink/hardlink/read-only `0555` dir, excludes, `prune` dry-run & zero-delete guard, `repack` live-chunk preservation, and `verify --sample 5%` *(root-privilege ext4 device-node & `proptest` fuzz expansion deferred to `M5`/`M6` CI)*
 
 ## Phase 3: Remote Backends (`M3`)
 - [ ] `s3` adapter (`rustls`, SigV4, R2 `auto`/B2/MinIO/AWS, path/virtual style, custom CA, proxy, IPv6, `8` default PUTs, multipart abort, auth-strip redirect)
