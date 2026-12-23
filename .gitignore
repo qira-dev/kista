@@ -1,0 +1,21 @@
+# Local audit artifacts (never commit)
+AUDIT/
+
+# Build outputs
+/target/
+**/target/
+
+# Local configs & secrets (never commit)
+kista.toml
+*.local.toml
+*.local.md
+*.key
+*.pem
+.env
+.env.*
+
+# Editor / OS noise
+.DS_Store
+*~
+*.swp
+*.tmp

@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spec-and-hygiene:
+    name: Spec & Repo Hygiene
+    runs-on: ubuntu-latest
+    outputs:
+      has_cargo: ${{ steps.detect.outputs.has_cargo }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify no private audit or local files committed
+        run: |
+          if [ -d "AUDIT" ]; then
+            echo "::error::AUDIT/ directory must never be committed to Git."
+            exit 1
+          fi
+          if find . -maxdepth 4 \( -name "*.local.md" -o -name "*.local.toml" -o -name "kista.toml" \) | grep -q .; then
+            echo "::error::Local private config/notes must never be committed."
+            exit 1
+          fi
+
+      - name: Verify core specification docs exist
+        run: |
+          for f in \
+            README.md \
+            LICENSE-MIT \
+            LICENSE-APACHE \
+            SECURITY.md \
+            CONTRIBUTING.md \
+            deny.toml \
+            architecture/BLUEPRINT.md \
+            architecture/REPOSITORY_FORMAT.md \
+            roadmap/ROADMAP.md \
+            planning/PLANNING.md \
+            planning/PHASE_CHECKLIST.md \
+            docs/adr/0001-pure-rust-zero-rsync.md \
+            docs/adr/0002-fastcdc-blake3-zstd-xchacha.md \
+            docs/adr/0003-core-vs-optional-features.md \
+            docs/adr/0004-cbor-endianness-and-locking.md; do
+            test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
+          done
+
+      - name: Detect Cargo workspace
+        id: detect
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  quality-gates:
+    name: Format, Clippy & Cargo-Deny
+    needs: spec-and-hygiene
+    if: needs.spec-and-hygiene.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  feature-matrix:
+    name: Feature Flags (${{ matrix.name }})
+    needs: spec-and-hygiene
+    if: needs.spec-and-hygiene.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-default-features
+            flags: --no-default-features
+          - name: default
+            flags: ""
+          - name: mount
+            flags: --no-default-features --features mount
+          - name: serve-append
+            flags: --no-default-features --features serve-append
+          - name: backend-webdav
+            flags: --no-default-features --features backend-webdav
+          - name: all-features
+            flags: --all-features
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FUSE dev headers when testing mount/all-features
+        if: contains(matrix.name, 'mount') || matrix.name == 'all-features'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse3-dev pkg-config
+      - name: Check & test feature set
+        run: |
+          cargo check --workspace --locked ${{ matrix.flags }}
+          cargo test --workspace --locked ${{ matrix.flags }}
+
+  linux-distros:
+    name: Linux Distro (${{ matrix.distro }})
+    needs: spec-and-hygiene
+    if: needs.spec-and-hygiene.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu-24.04
+            image: ubuntu:24.04
+            install: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gcc pkg-config libacl1-dev
+          - distro: debian-bookworm
+            image: debian:bookworm
+            install: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gcc pkg-config libacl1-dev
+          - distro: archlinux
+            image: archlinux:latest
+            install: pacman -Syu --noconfirm ca-certificates curl gcc pkgconf acl
+          - distro: almalinux-9
+            image: almalinux:9
+            install: dnf install -y ca-certificates curl gcc pkgconf-pkg-config libacl-devel
+    steps:
+      - name: Install distro build dependencies
+        run: ${{ matrix.install }}
+      - uses: actions/checkout@v4
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build & test core (no external C sync binaries)
+        run: |
+          cargo build --workspace --locked --no-default-features
+          cargo test --workspace --locked --no-default-features
+
+  musl-static:
+    name: Portable Static Build (x86_64-unknown-linux-musl)
+    needs: spec-and-hygiene
+    if: needs.spec-and-hygiene.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build portable static binary
+        run: cargo build --release --locked --no-default-features --target x86_64-unknown-linux-musl

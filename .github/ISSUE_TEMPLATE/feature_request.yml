@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest an improvement aligned with kista's Iron Core / Optional Features boundaries
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Suggested Tier
+      options:
+        - Iron Core
+        - Optional Cargo feature flag
+        - Documentation / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+    validations:
+      required: true

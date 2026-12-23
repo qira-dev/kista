@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug, crash, or POSIX/distro compatibility issue in kista
+labels: ["bug"]
+body:
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distribution & Kernel
+      placeholder: e.g. Ubuntu 24.04 / Arch Linux / Debian 12 / AlmaLinux 9, kernel 6.8
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: kista Version & Enabled Features
+      placeholder: e.g. kista 0.1.0 (default / --features mount)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Do NOT paste passphrases, recovery keys, tokens, or private paths.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Expected vs Actual Output (with exit code)
+    validations:
+      required: true
