@@ -1,0 +1,18 @@
+# kista configuration example (schema version 1)
+# Copy to a local path and validate with:
+#   kista config-check --config kista.toml
+#
+# Note: Unknown keys are rejected by `deny_unknown_fields`.
+# Passphrases and remote credentials are never stored in this file; use
+# `--password-file` (mode 0600) or environment variables instead.
+
+# Required configuration format version (must be 1).
+version = 1
+
+# Target packfile size in MiB (default: 32).
+# Keep bounded for low-RAM machines (4 GiB ceiling).
+packfile_size_mib = 32
+
+# Hold the repository advisory flock while `--post-hook` runs (recommended: false).
+# Only set to true if your post-backup hook explicitly opens the same repo.
+release_lock_before_hook = false
