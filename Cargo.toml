@@ -33,8 +33,8 @@ toml = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 zstd = "0.13"
 
-kista-crypto = { path = "crates/kista-crypto" }
-kista-chunker = { path = "crates/kista-chunker" }
-kista-backend = { path = "crates/kista-backend" }
-kista-meta = { path = "crates/kista-meta" }
-kista-repo = { path = "crates/kista-repo" }
+kista-crypto = { version = "0.1.0", path = "crates/kista-crypto" }
+kista-chunker = { version = "0.1.0", path = "crates/kista-chunker" }
+kista-backend = { version = "0.1.0", path = "crates/kista-backend" }
+kista-meta = { version = "0.1.0", path = "crates/kista-meta" }
+kista-repo = { version = "0.1.0", path = "crates/kista-repo" }
