@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "kista-backend"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "thiserror",
  "ureq",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "kista-chunker"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "kista-cli"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "kista-backend",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "kista-crypto"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "kista-meta"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "rustix",
  "thiserror",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "kista-mount"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "fuser",
  "kista-backend",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "kista-repo"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "ciborium",
  "hex",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "kista-serve"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "kista-backend",
  "thiserror",
