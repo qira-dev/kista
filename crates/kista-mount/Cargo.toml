@@ -12,7 +12,7 @@ default = []
 mount = ["dep:fuser", "dep:kista-backend", "dep:kista-repo", "dep:thiserror"]
 
 [dependencies]
-fuser = { version = "0.14", default-features = false, features = ["libfuse"], optional = true }
+fuser = { version = "0.16", default-features = false, features = ["libfuse"], optional = true }
 kista-backend = { workspace = true, optional = true }
 kista-repo = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
