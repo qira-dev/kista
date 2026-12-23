@@ -1084,4 +1084,45 @@ mod tests {
         };
         assert!(validate_trailer(&overlap, 100).is_err());
     }
+
+    #[test]
+    fn local_backend_orphan_tmp_ignored_and_verified() {
+        use kista_backend::LocalBackend;
+        let tmp = std::env::temp_dir().join(format!("kista_local_m1_{}", std::process::id()));
+        let repo_dir = tmp.join("repo");
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("note.txt"), b"crash resilience test").expect("write");
+
+        let backend = LocalBackend::new(repo_dir.clone());
+        backend.ensure_root().expect("ensure root");
+        let params = KdfParams {
+            memory_kib: 8 * 1024,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let (repo, _) = Repository::init(&backend, b"pass", params).expect("init");
+        let sum = repo.backup_dir(&src).expect("backup");
+
+        // Simulate crash-leftover orphan .tmp files
+        fs::create_dir_all(repo_dir.join("packs/00")).expect("mkdir packs");
+        fs::write(repo_dir.join("packs/00/deadbeef.tmp"), b"half written").expect("orphan pack");
+        fs::write(repo_dir.join("snapshots/partial.tmp"), b"half snap").expect("orphan snap");
+
+        let rep = repo.verify_all().expect("verify");
+        assert!(rep.ok);
+        assert_eq!(rep.packs_checked, 1);
+        assert_eq!(rep.snapshots_checked, 1);
+
+        let restored = repo.restore(&sum.snapshot_id[0..8], &dst).expect("restore");
+        assert_eq!(restored, 1);
+        assert_eq!(
+            fs::read(dst.join("note.txt")).expect("read"),
+            b"crash resilience test"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

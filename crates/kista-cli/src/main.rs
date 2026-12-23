@@ -1,21 +1,36 @@
-//! Single-binary `kista` CLI with structured `--json` output and locked exit-code matrix.
+//! Single-binary `kista` CLI with structured `--json` output, `kista.toml` validation,
+//! `0600` passphrase-file support, `flock` locking, and locked exit-code matrix.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use kista_backend::{LocalBackend, StorageBackend};
 use kista_crypto::KdfParams;
+use kista_meta::{acquire_repo_lock, MetaError};
 use kista_repo::{RepoError, Repository};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const EXIT_OK: u8 = 0;
 const EXIT_FATAL: u8 = 1;
+const EXIT_USAGE: u8 = 2;
 const EXIT_PARTIAL: u8 = 3;
+const EXIT_LOCK_BUSY: u8 = 4;
 const EXIT_VERIFY_FAIL: u8 = 5;
 const EXIT_AUTH_FAIL: u8 = 6;
 
 const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KistaConfig {
+    version: u32,
+    #[serde(default)]
+    packfile_size_mib: Option<u32>,
+    #[serde(default)]
+    release_lock_before_hook: bool,
+}
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +43,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Read repository passphrase from a restricted (0600) file path.
+    #[arg(long, global = true)]
+    password_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -38,6 +57,16 @@ enum Commands {
     Init {
         #[arg(long)]
         repo: PathBuf,
+    },
+    /// Validate a kista.toml configuration file.
+    ConfigCheck {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Scan a source directory and report dry-run backup size before writing.
+    Plan {
+        #[arg(long)]
+        source: PathBuf,
     },
     /// Back up a local directory into an existing repository.
     Backup {
@@ -65,6 +94,18 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
     },
+    /// Remove stale advisory lock files (requires explicit --stale).
+    Unlock {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        stale: bool,
+    },
+    /// Inspect repository health and local permissions.
+    Doctor {
+        #[arg(long)]
+        repo: PathBuf,
+    },
     /// Show repository status summary.
     Status {
         #[arg(long)]
@@ -81,12 +122,28 @@ struct JsonEnvelope<T: Serialize> {
     data: T,
 }
 
-fn read_passphrase() -> Result<Vec<u8>, String> {
+fn read_passphrase(password_file: Option<&Path>) -> Result<Vec<u8>, String> {
+    if let Some(path) = password_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(path).map_err(|e| format!("cannot stat password file: {e}"))?;
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "password file '{}' has overly open permissions ({:#o}); require 0600",
+                    path.display(),
+                    mode & 0o777
+                ));
+            }
+        }
+        let raw =
+            fs::read_to_string(path).map_err(|e| format!("cannot read password file: {e}"))?;
+        return Ok(raw.trim_end_matches(&['\n', '\r'][..]).as_bytes().to_vec());
+    }
     std::env::var("KISTA_PASSWORD")
         .map(|s| s.into_bytes())
-        .map_err(|_| {
-            "set KISTA_PASSWORD environment variable (TTY prompt lands in M1.1)".to_string()
-        })
+        .map_err(|_| "provide --password-file (0600) or set KISTA_PASSWORD".to_string())
 }
 
 fn map_repo_err(e: &RepoError) -> u8 {
@@ -106,6 +163,60 @@ fn emit_json<T: Serialize>(ok: bool, data: T) {
     if let Ok(s) = serde_json::to_string_pretty(&env) {
         println!("{s}");
     }
+}
+
+fn lock_path(repo: &Path) -> PathBuf {
+    repo.join("locks").join("local.flock")
+}
+
+fn ensure_lock_parent(repo: &Path) -> Result<(), std::io::Error> {
+    fs::create_dir_all(repo.join("locks"))
+}
+
+fn scan_source(source: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![source.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn validate_config_file(path: &Path) -> Result<KistaConfig, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("failed to read config: {e}"))?;
+    let cfg: KistaConfig = toml::from_str(&text).map_err(|e| format!("invalid kista.toml: {e}"))?;
+    if cfg.version != 1 {
+        return Err(format!(
+            "unsupported config version {}; expected 1",
+            cfg.version
+        ));
+    }
+    if let Some(sz) = cfg.packfile_size_mib {
+        if !(16..=64).contains(&sz) {
+            return Err(format!(
+                "packfile_size_mib {sz} outside safe 16..=64 MiB range"
+            ));
+        }
+    }
+    Ok(cfg)
 }
 
 fn main() -> ExitCode {
@@ -128,8 +239,51 @@ fn main() -> ExitCode {
             }
             EXIT_OK
         }
+        Commands::ConfigCheck { config } => match validate_config_file(&config) {
+            Ok(cfg) => {
+                if cli.json {
+                    emit_json(
+                        true,
+                        serde_json::json!({
+                            "config": config.display().to_string(),
+                            "version": cfg.version,
+                            "packfile_size_mib": cfg.packfile_size_mib.unwrap_or(32),
+                            "release_lock_before_hook": cfg.release_lock_before_hook,
+                        }),
+                    );
+                } else {
+                    println!("config OK: {}", config.display());
+                }
+                EXIT_OK
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                EXIT_USAGE
+            }
+        },
+        Commands::Plan { source } => {
+            let (files, bytes) = scan_source(&source);
+            if cli.json {
+                emit_json(
+                    true,
+                    serde_json::json!({
+                        "source": source.display().to_string(),
+                        "files": files,
+                        "logical_bytes": bytes,
+                    }),
+                );
+            } else {
+                println!(
+                    "plan source={} files={} bytes={}",
+                    source.display(),
+                    files,
+                    bytes
+                );
+            }
+            EXIT_OK
+        }
         Commands::Init { repo } => {
-            let pass = match read_passphrase() {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -164,11 +318,26 @@ fn main() -> ExitCode {
             }
         }
         Commands::Backup { repo, source } => {
-            let pass = match read_passphrase() {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("error: {msg}");
                     return ExitCode::from(EXIT_AUTH_FAIL);
+                }
+            };
+            if let Err(e) = ensure_lock_parent(&repo) {
+                eprintln!("error: {e}");
+                return ExitCode::from(EXIT_FATAL);
+            }
+            let _lock = match acquire_repo_lock(&lock_path(&repo), false) {
+                Ok(l) => l,
+                Err(MetaError::LockBusy) => {
+                    eprintln!("error: repository lock busy");
+                    return ExitCode::from(EXIT_LOCK_BUSY);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(EXIT_FATAL);
                 }
             };
             let backend = LocalBackend::new(repo);
@@ -218,7 +387,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Snapshots { repo } => {
-            let pass = match read_passphrase() {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -273,11 +442,26 @@ fn main() -> ExitCode {
             snapshot,
             target,
         } => {
-            let pass = match read_passphrase() {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("error: {msg}");
                     return ExitCode::from(EXIT_AUTH_FAIL);
+                }
+            };
+            if let Err(e) = ensure_lock_parent(&repo) {
+                eprintln!("error: {e}");
+                return ExitCode::from(EXIT_FATAL);
+            }
+            let _lock = match acquire_repo_lock(&lock_path(&repo), false) {
+                Ok(l) => l,
+                Err(MetaError::LockBusy) => {
+                    eprintln!("error: repository lock busy");
+                    return ExitCode::from(EXIT_LOCK_BUSY);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(EXIT_FATAL);
                 }
             };
             let backend = LocalBackend::new(repo);
@@ -304,7 +488,7 @@ fn main() -> ExitCode {
             }
         }
         Commands::Verify { repo } => {
-            let pass = match read_passphrase() {
+            let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -350,6 +534,55 @@ fn main() -> ExitCode {
                     eprintln!("error: {e}");
                     map_repo_err(&e)
                 }
+            }
+        }
+        Commands::Unlock { repo, stale } => {
+            if !stale {
+                eprintln!("error: pass --stale explicitly to remove stale advisory lock files");
+                return ExitCode::from(EXIT_USAGE);
+            }
+            let lp = lock_path(&repo);
+            if lp.exists() {
+                if let Err(e) = fs::remove_file(&lp) {
+                    eprintln!("error: failed to remove lock file: {e}");
+                    return ExitCode::from(EXIT_FATAL);
+                }
+            }
+            if cli.json {
+                emit_json(true, serde_json::json!({ "unlocked": true }));
+            } else {
+                println!("Unlocked stale local lock at {}", lp.display());
+            }
+            EXIT_OK
+        }
+        Commands::Doctor { repo } => {
+            let has_config = repo.join("config").exists();
+            let backend = LocalBackend::new(repo.clone());
+            let packs = backend.list("packs/").map(|v| v.len()).unwrap_or(0);
+            let idxs = backend.list("index/").map(|v| v.len()).unwrap_or(0);
+            let snaps = backend.list("snapshots/").map(|v| v.len()).unwrap_or(0);
+            let ok = has_config;
+            if cli.json {
+                emit_json(
+                    ok,
+                    serde_json::json!({
+                        "repo": repo.display().to_string(),
+                        "has_config": has_config,
+                        "packs": packs,
+                        "indexes": idxs,
+                        "snapshots": snaps,
+                    }),
+                );
+            } else {
+                println!(
+                    "doctor ok={} config={} packs={} indexes={} snapshots={}",
+                    ok, has_config, packs, idxs, snaps
+                );
+            }
+            if ok {
+                EXIT_OK
+            } else {
+                EXIT_FATAL
             }
         }
         Commands::Status { repo } => {

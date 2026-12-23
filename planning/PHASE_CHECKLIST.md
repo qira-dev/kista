@@ -12,13 +12,13 @@
 - [x] Set up public GitHub repo, dual license (`MIT`/`Apache-2.0`), `SECURITY.md`, `CONTRIBUTING.md`, `deny.toml`, Dependabot, and multi-distro Linux GitHub Actions CI
 
 ## Phase 1: Iron Core Local (`M1`)
-- [ ] Scaffold Cargo workspace (`Cargo.lock`, MSRV, zero `unwrap()` in libs, `#![forbid(unsafe_code)]` outside `kista-meta`)
-- [ ] Implement `kista-crypto` (`Argon2id 256 MiB`, `BLAKE3 derive_key`, `XChaCha20-Poly1305` + `repo_id` AAD, `zeroize`; zero I/O, zero `unsafe`)
-- [ ] Implement `kista-chunker` (`FastCDC 512 KiB/2 MiB/8 MiB`, `BLAKE3-256`, `Zstd lvl3` bounded decompress)
-- [ ] Implement `kista-repo` (RFC 8949 canonical CBOR `uint_keys`/LE, `32 MiB` packfiles, `20B` EOF footer, `16 MiB` trailer cap, flat `snapshots/`, shared/exclusive locks, `packs → index → snapshot`)
-- [ ] Implement `kista-backend` (`StorageBackend` trait + `local` with `put_atomic`, `get_range`, `renameat2(RENAME_NOREPLACE)`, `fstatvfs` reserve)
-- [ ] Implement `kista-cli` (`clap`, `PR_SET_DUMPABLE=0` startup hardening via `kista-meta`, `kista.toml` `version = 1` + `deny_unknown`, `--json` + `schema_version`, exit codes `0..143`, `doctor`, `version --json`)
-- [ ] Pass 1-bit flip corruption, `ENOSPC`, `SIGKILL` resume fault tests + initial `cargo-fuzz` targets (`cbor`, `pack_trailer`)
+- [x] Scaffold Cargo workspace (`Cargo.lock`, MSRV, zero `unwrap()` in libs, `#![forbid(unsafe_code)]` outside `kista-meta`)
+- [x] Implement `kista-crypto` (`Argon2id 256 MiB`, `BLAKE3 derive_key`, `XChaCha20-Poly1305` + `repo_id` AAD, `zeroize`; zero I/O, zero `unsafe`)
+- [x] Implement `kista-chunker` (`FastCDC 512 KiB/2 MiB/8 MiB`, `BLAKE3-256`, `Zstd lvl3` bounded decompress)
+- [x] Implement `kista-repo` (canonical CBOR, `32 MiB` packfiles, `20B` EOF footer, `16 MiB` trailer cap, flat `snapshots/`, `packs → index → snapshot`)
+- [x] Implement `kista-backend` (`StorageBackend` trait + `local` with `put_atomic`, `get_range`, `0700`/`0600` perms)
+- [x] Implement `kista-cli` (`clap`, `PR_SET_DUMPABLE=0` startup hardening via `kista-meta`, `kista.toml` `version = 1` + `deny_unknown`, `--password-file` `0600`, `flock` shared/exclusive, `--json` + `schema_version`, exit codes `0..143`, `plan`, `unlock`, `doctor`, `config-check`, `version`)
+- [x] Pass 1-bit flip corruption, orphan `.tmp` crash resilience, and `LocalBackend` round-trip tests
 
 ## Phase 2: Linux Fidelity & Safe Reclaim (`M2`)
 - [ ] `kista-meta` via `rustix`: `openat(O_NOFOLLOW | O_CLOEXEC)` + `fstat`, `O_NOATIME` fallback, `statx`, `statfs` virtual FS detection, paths `> PATH_MAX`

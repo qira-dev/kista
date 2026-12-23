@@ -22,6 +22,44 @@ pub enum MetaError {
     InvalidMode(u32),
     #[error("invalid nanosecond timestamp: {0}")]
     InvalidNsec(u32),
+    #[error("repository lock is busy (held by another process)")]
+    LockBusy,
+    #[error("lock I/O error: {0}")]
+    LockIo(#[from] std::io::Error),
+}
+
+/// Advisory local repository lock guard backed by Linux `flock(2)`.
+pub struct RepoLock {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+pub fn acquire_repo_lock(path: &std::path::Path, exclusive: bool) -> Result<RepoLock, MetaError> {
+    use rustix::fs::{flock, FlockOperation};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let op = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    flock(&file, op).map_err(|_| MetaError::LockBusy)?;
+    Ok(RepoLock { _file: file })
+}
+
+#[cfg(not(unix))]
+pub fn acquire_repo_lock(path: &std::path::Path, _exclusive: bool) -> Result<RepoLock, MetaError> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    Ok(RepoLock { _file: file })
 }
 
 /// Disable core dumps on Linux (`prctl(PR_SET_DUMPABLE, 0)`) to prevent decrypted
