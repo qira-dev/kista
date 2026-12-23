@@ -1,0 +1,11 @@
+[package]
+name = "kista-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "StorageBackend trait, atomic local backend, and in-memory test backend for kista"
+
+[dependencies]
+thiserror.workspace = true

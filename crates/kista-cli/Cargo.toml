@@ -1,0 +1,21 @@
+[package]
+name = "kista-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted backup CLI"
+
+[[bin]]
+name = "kista"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+kista-backend.workspace = true
+kista-crypto.workspace = true
+kista-meta.workspace = true
+kista-repo.workspace = true
+serde.workspace = true
+serde_json.workspace = true

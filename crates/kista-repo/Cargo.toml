@@ -1,0 +1,19 @@
+[package]
+name = "kista-repo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OS-agnostic repository engine, packfiles, canonical CBOR manifests, and verification for kista"
+
+[dependencies]
+ciborium.workspace = true
+hex.workspace = true
+kista-backend.workspace = true
+kista-chunker.workspace = true
+kista-crypto.workspace = true
+kista-meta.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

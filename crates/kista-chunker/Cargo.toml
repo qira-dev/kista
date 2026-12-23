@@ -1,0 +1,14 @@
+[package]
+name = "kista-chunker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure CPU FastCDC chunking, BLAKE3-256 hashing, and bounded Zstd compression for kista"
+
+[dependencies]
+blake3.workspace = true
+fastcdc.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
