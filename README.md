@@ -2,9 +2,9 @@
 
 <img alt="kista" src="assets/kista-logo.svg" width="280">
 
-**Pure-Rust, Zero-`rsync`, Content-Addressed, End-to-End Encrypted Backup CLI**
+**Content-Addressed, End-to-End Encrypted Backup CLI for Linux**
 
-*FastCDC chunking, BLAKE3 content addressing, zstd compression, and XChaCha20-Poly1305 authenticated encryption with full Linux POSIX fidelity, crash-safe incremental snapshots, and pluggable storage backends (`local`, `S3`, `SFTP`, `WebDAV`)—no external C sync binaries, no background daemon, no telemetry.*
+*FastCDC chunking, BLAKE3 content addressing, zstd compression, and XChaCha20-Poly1305 authenticated encryption with full Linux POSIX fidelity, crash-safe incremental snapshots, and pluggable storage backends (`local`, `S3`, `SFTP`, `WebDAV`)—single static Rust binary, no background daemon, no telemetry.*
 
 [![CI](https://github.com/qira-dev/kista/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/kista/actions/workflows/ci.yml)
 [![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v2.2.0)
@@ -29,7 +29,7 @@ Most Linux backup setups fall into two fragile patterns:
 
 **`kista`** solves both with a minimal, systems-engineered Rust core:
 
-- **Single Portable Static Binary:** Ships as a stripped `x86_64-unknown-linux-musl` executable (plus native `.deb`, `.rpm`, and Arch `PKGBUILD` packages) with zero runtime `rsync` or OpenSSL C dependencies.
+- **Single Portable Static Binary:** Ships as a stripped `x86_64-unknown-linux-musl` executable (plus native `.deb`, `.rpm`, and Arch `PKGBUILD` packages) with zero external runtime C sync or OpenSSL dependencies.
 - **Full Linux POSIX Fidelity:** Preserves regular files, directories, symlinks, hardlinks, modes, numeric `uid`/`gid`, nanosecond timestamps, xattrs, and sparse file extents (`SEEK_DATA`/`SEEK_HOLE`), with explicit `--strict-metadata` vs unprivileged lossy mode.
 - **Crash-Safe Content-Addressed Storage:** `FastCDC` variable-size chunking, `BLAKE3` content IDs, optional bounded `zstd` compression, and `XChaCha20-Poly1305` AEAD envelopes bound via domain-separated AAD.
 - **Fail-Closed Maintenance & Security:** Safe two-phase `prune` enforcing `grace_hours` and clock-skew protection, `O_NOFOLLOW` symlink-safe restore, `flock` advisory locks with inode verification, direct `execve` hooks with scrubbed secret environments, and strict `known_hosts` verification on SFTP.
@@ -47,7 +47,7 @@ flowchart TD
         HOOK["Direct execve Hooks\nenv_clear + Strict Allowlist + Timeout"]
     end
 
-    subgraph Core["Pure-Rust Core Engine (#![forbid(unsafe_code)])"]
+    subgraph Core["Pure-Rust Core Engine (Zero unsafe blocks across all 8 crates)"]
         CRYPTO["kista-crypto\nArgon2id (capped) · XChaCha20-Poly1305\nDomain-Separated AAD · Zeroize"]
         CHUNK["kista-chunker\nFastCDC · BLAKE3 IDs\nBounded zstd (64 MiB Bomb Defense)"]
         META["kista-meta\nPOSIX / xattrs / Sparse Extents\nflock · execve Hook Runner"]
@@ -119,14 +119,16 @@ sequenceDiagram
 
 ## Measured `M5` Dogfood Performance
 
-Release build (`target/release/kista`, `3.6 MB`, `--features backend-webdav,serve-append`) on `ext4` under `systemd-run --user --scope -p MemoryMax=4G`:
+Unstripped `glibc` `M5` dogfood build (`3.6 MB`, `--features backend-webdav,serve-append`) on `ext4` under `systemd-run --user --scope -p MemoryMax=4G`:
 
 | Operation | Workload | Wall Time | Repo Delta / Size | Peak RSS |
 | :--- | :--- | :---: | :---: | :---: |
-| **Full backup** | `~528 MiB` logical | **17.33 s** | `256 MiB` packed (~2.06× compression + dedup) | `~525 MiB` |
+| **Full backup** | `~528 MiB` logical | **17.33 s** | `256 MiB` packed (`2.06×` ratio) | `~525 MiB` |
 | **Incremental backup** | `+1` small file | **2.33 s** | `15.6 KiB` delta (`1` new chunk, `178` reused) | `~260 MiB` |
 | **Full verify (`--sample 100`)** | Full repository | **1.44 s** | Read-only (`BLAKE3` + AEAD) | `~260 MiB` |
-| **Cold-DR restore** | Zero cache, passphrase only | **13.15 s** | Byte-for-byte clean + orphan `.tmp` resilient | `~260 MiB` |
+| **Cold-DR restore** | Zero cache, passphrase only (`16` files) | **13.15 s** | Byte-for-byte clean + orphan `.tmp` resilient | `~260 MiB` |
+
+*Prebuilt `v2.2.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.41 MB` (`2.30 MiB`) `.tar.gz`, `2.03 MB` (`1.93 MiB`) `.deb`, `2.41 MB` (`2.30 MiB`) `.rpm`.*
 
 ---
 
@@ -202,7 +204,7 @@ kista restore --repo /path/to/repo --password-file ~/.config/kista/passphrase --
 
 ## CLI Command Reference
 
-All **15 subcommands** (global flags: `--json`, `--password-file <PATH>`, `--config <PATH>`):
+All **15 subcommands** (`13` in default build, `14` in prebuilt release packages with `serve`, `15` with `--all-features`; global flags: `--json`, `--password-file <PATH>`, `--config <PATH>`):
 
 | Subcommand | Purpose | Key Flags |
 | :--- | :--- | :--- |

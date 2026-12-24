@@ -88,7 +88,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: qira-dev <https://github.com/qira-dev/kista>
-          Description: Pure-Rust, zero-rsync, content-addressed, encrypted backup CLI
+          Description: Content-addressed, end-to-end encrypted backup CLI for Linux
            Content-addressed, end-to-end encrypted Linux backup tool with pluggable
            backends (local, S3, SFTP, WebDAV), FUSE mount, and append-only server.
           EOF
@@ -105,14 +105,14 @@ jobs:
           Name:           kista
           Version:        ${VER}
           Release:        1%{?dist}
-          Summary:        Pure-Rust, zero-rsync, content-addressed, encrypted backup CLI
+          Summary:        Content-addressed, end-to-end encrypted backup CLI for Linux
           License:        MIT OR Apache-2.0
           URL:            https://github.com/qira-dev/kista
           BuildArch:      x86_64
           %global debug_package %{nil}
 
           %description
-          Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted backup CLI
+          Content-addressed, end-to-end encrypted backup CLI for Linux written in Rust
           with pluggable backends (local, S3, SFTP, WebDAV), FUSE mount, and append-only server.
 
           %install

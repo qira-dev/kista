@@ -2,7 +2,7 @@
 pkgname=kista-bin
 pkgver=2.2.0
 pkgrel=1
-pkgdesc="Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted backup CLI"
+pkgdesc="Content-addressed, end-to-end encrypted backup CLI for Linux written in Rust"
 arch=('x86_64')
 url="https://github.com/qira-dev/kista"
 license=('MIT' 'Apache-2.0')

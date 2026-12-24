@@ -477,7 +477,7 @@ fn resolve_repo_spec(
     name = "kista",
     version,
     before_help = "[k] kista",
-    about = "Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted backup CLI"
+    about = "Content-addressed, end-to-end encrypted backup CLI for Linux"
 )]
 struct Cli {
     /// Emit deterministic JSON on stdout (progress stays on stderr).

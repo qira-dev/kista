@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted backup CLI"
+description = "Content-addressed, end-to-end encrypted backup CLI for Linux written in Rust"
 
 [[bin]]
 name = "kista"
