@@ -1,0 +1,6 @@
+target/
+.git/
+AUDIT/
+.video_agent/
+planning/dogfood.local.md
+*.local.md

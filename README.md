@@ -155,6 +155,9 @@ curl -fsSLO https://github.com/qira-dev/kista/releases/download/v2.2.0/SHA256SUM
 grep " kista-v2.2.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
 tar -xzf kista-v2.2.0-x86_64-unknown-linux-musl.tar.gz
 sudo install -m 0755 kista-v2.2.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
+
+# Container image (GHCR — includes ca-certificates & openssh-client)
+docker run --rm ghcr.io/qira-dev/kista:v2.2.0 --version
 ```
 
 Verified installer script (installs `kista` + shell completions into `~/.local` after checking `SHA256SUMS`):
