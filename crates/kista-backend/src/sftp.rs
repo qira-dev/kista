@@ -95,6 +95,31 @@ pub struct SystemSshTransport {
     config: SftpConfig,
 }
 
+/// POSIX single-quote escaping: wraps in `'...'` and replaces each `'` with `'\''`.
+pub fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn validate_remote_root(root: &str) -> Result<(), BackendError> {
+    if root.is_empty() || root.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(BackendError::InvalidKey(
+            root.to_string(),
+            "remote_root is empty or contains control/NUL characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl SystemSshTransport {
     pub fn new(config: SftpConfig) -> Self {
         Self { config }
@@ -106,6 +131,8 @@ impl SystemSshTransport {
             .arg("BatchMode=yes")
             .arg("-o")
             .arg("StrictHostKeyChecking=yes")
+            .arg("-o")
+            .arg("ConnectTimeout=15")
             .arg("-o")
             .arg(format!(
                 "UserKnownHostsFile={}",
@@ -131,59 +158,108 @@ impl SystemSshTransport {
     }
 }
 
+fn check_ssh_transport_err(
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+    ctx: &str,
+) -> BackendError {
+    let msg = String::from_utf8_lossy(stderr);
+    let trimmed = msg.trim();
+    if status.code() == Some(255) {
+        BackendError::TransientNetwork(format!(
+            "ssh transport/auth error (exit 255) during {ctx}: {trimmed}"
+        ))
+    } else if trimmed.is_empty() {
+        BackendError::TransientNetwork(format!("ssh command failed ({status}) during {ctx}"))
+    } else {
+        BackendError::TransientNetwork(format!(
+            "ssh command failed ({status}) during {ctx}: {trimmed}"
+        ))
+    }
+}
+
 impl SftpTransport for SystemSshTransport {
     fn mkdir_p(&self, dir: &str) -> Result<(), BackendError> {
-        let status = self
-            .base_cmd(&format!("mkdir -p -- '{dir}'"))
+        let qdir = shell_quote(dir);
+        let out = self
+            .base_cmd(&format!("mkdir -p -- {qdir}"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .status()
+            .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh spawn failed: {e}")))?;
-        if status.success() {
+        if out.status.success() {
             Ok(())
+        } else if out.status.code() == Some(255) {
+            Err(check_ssh_transport_err(out.status, &out.stderr, dir))
         } else {
             Err(BackendError::PermissionDenied(format!(
-                "remote mkdir failed: {dir}"
+                "remote mkdir failed: {dir}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
             )))
         }
     }
 
     fn write_atomic(&self, remote_path: &str, data: &[u8]) -> Result<(), BackendError> {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let tmp_path = format!("{remote_path}.{}.tmp", std::process::id());
+        let qtmp = shell_quote(&tmp_path);
+        let qdest = shell_quote(remote_path);
         let mut child = self
             .base_cmd(&format!(
-                "umask 077 && cat > '{tmp_path}' && mv -f -- '{tmp_path}' '{remote_path}'"
+                "umask 077 && cat > {qtmp} && mv -f -- {qtmp} {qdest}"
             ))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh spawn failed: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(data)
-                .map_err(|e| BackendError::TransientNetwork(format!("ssh stdin write: {e}")))?;
-        }
+
+        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err_pipe.by_ref().take(64 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let write_err = child
+            .stdin
+            .take()
+            .and_then(|mut stdin| stdin.write_all(data).err());
         let status = child
             .wait()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh wait failed: {e}")))?;
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if let Some(e) = write_err {
+            return Err(BackendError::TransientNetwork(format!(
+                "ssh stdin write failed for {remote_path}: {e}; stderr={}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
+        }
         if status.success() {
             Ok(())
         } else {
-            Err(BackendError::TransientNetwork(format!(
-                "remote atomic put failed: {remote_path}"
-            )))
+            Err(check_ssh_transport_err(status, &stderr, remote_path))
         }
     }
 
     fn read_all(&self, remote_path: &str) -> Result<Vec<u8>, BackendError> {
+        let qpath = shell_quote(remote_path);
         let out = self
-            .base_cmd(&format!("cat -- '{remote_path}'"))
+            .base_cmd(&format!("cat -- {qpath}"))
             .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh read failed: {e}")))?;
         if out.status.success() {
             Ok(out.stdout)
+        } else if out.status.code() == Some(255) {
+            Err(check_ssh_transport_err(
+                out.status,
+                &out.stderr,
+                remote_path,
+            ))
         } else {
             Err(BackendError::NotFound(remote_path.to_string()))
         }
@@ -195,30 +271,46 @@ impl SftpTransport for SystemSshTransport {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, BackendError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let qpath = shell_quote(remote_path);
+        let start_1based = offset
+            .checked_add(1)
+            .ok_or_else(|| BackendError::IntegrityMismatch("range offset overflow".to_string()))?;
         let out = self
             .base_cmd(&format!(
-                "dd if='{remote_path}' bs=1 skip={offset} count={len} status=none"
+                "tail -c +{start_1based} -- {qpath} | head -c {len}"
             ))
             .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh range failed: {e}")))?;
+        if out.status.code() == Some(255) {
+            return Err(check_ssh_transport_err(
+                out.status,
+                &out.stderr,
+                remote_path,
+            ));
+        }
         if out.status.success() && out.stdout.len() == len {
             Ok(out.stdout)
         } else {
             Err(BackendError::IntegrityMismatch(format!(
-                "remote range failed for {remote_path}"
+                "remote range failed for {remote_path} (got {} of {len} bytes)",
+                out.stdout.len()
             )))
         }
     }
 
     fn list_recursive(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
+        let qprefix = shell_quote(prefix);
         let out = self
-            .base_cmd(&format!("find '{prefix}' -type f 2>/dev/null || true"))
+            .base_cmd(&format!(
+                "if test -d {qprefix}; then find {qprefix} -type f; fi"
+            ))
             .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh list failed: {e}")))?;
         if !out.status.success() {
-            return Err(BackendError::TransientNetwork(
-                "remote list failed".to_string(),
-            ));
+            return Err(check_ssh_transport_err(out.status, &out.stderr, prefix));
         }
         let s = String::from_utf8_lossy(&out.stdout);
         Ok(s.lines()
@@ -228,32 +320,62 @@ impl SftpTransport for SystemSshTransport {
     }
 
     fn exists(&self, remote_path: &str) -> Result<bool, BackendError> {
-        let status = self
-            .base_cmd(&format!("test -e '{remote_path}'"))
-            .status()
+        let qpath = shell_quote(remote_path);
+        let out = self
+            .base_cmd(&format!("test -e {qpath}"))
+            .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh exists failed: {e}")))?;
-        Ok(status.success())
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            Some(255) | None => Err(check_ssh_transport_err(
+                out.status,
+                &out.stderr,
+                remote_path,
+            )),
+            _ => Err(check_ssh_transport_err(
+                out.status,
+                &out.stderr,
+                remote_path,
+            )),
+        }
     }
 
     fn remove(&self, remote_path: &str) -> Result<(), BackendError> {
-        let status = self
-            .base_cmd(&format!("rm -f -- '{remote_path}'"))
-            .status()
+        let qpath = shell_quote(remote_path);
+        let out = self
+            .base_cmd(&format!("rm -f -- {qpath}"))
+            .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh rm failed: {e}")))?;
-        if status.success() {
+        if out.status.success() {
             Ok(())
+        } else if out.status.code() == Some(255) {
+            Err(check_ssh_transport_err(
+                out.status,
+                &out.stderr,
+                remote_path,
+            ))
         } else {
             Err(BackendError::NotFound(remote_path.to_string()))
         }
     }
 
     fn stat_len(&self, remote_path: &str) -> Result<u64, BackendError> {
+        let qpath = shell_quote(remote_path);
         let out = self
-            .base_cmd(&format!("stat -c %s -- '{remote_path}'"))
+            .base_cmd(&format!("stat -c %s -- {qpath}"))
             .output()
             .map_err(|e| BackendError::TransientNetwork(format!("ssh stat failed: {e}")))?;
         if !out.status.success() {
-            return Err(BackendError::NotFound(remote_path.to_string()));
+            return if out.status.code() == Some(255) {
+                Err(check_ssh_transport_err(
+                    out.status,
+                    &out.stderr,
+                    remote_path,
+                ))
+            } else {
+                Err(BackendError::NotFound(remote_path.to_string()))
+            };
         }
         let s = String::from_utf8_lossy(&out.stdout);
         s.trim()
@@ -278,6 +400,7 @@ impl<T: SftpTransport> SftpBackend<T> {
     }
 
     fn full_path(&self, key: &str) -> Result<String, BackendError> {
+        validate_remote_root(&self.remote_root)?;
         validate_key(key)?;
         Ok(format!("{}/{key}", self.remote_root))
     }
@@ -445,5 +568,15 @@ mod tests {
     fn sftp_backend_passes_conformance_suite() {
         let backend = SftpBackend::new("/srv/kista".to_string(), MockSftpTransport::default());
         run_conformance_suite(&backend);
+    }
+
+    #[test]
+    fn sftp_shell_quote_and_key_injection_rejected() {
+        assert_eq!(shell_quote("/srv/kista's;id"), "'/srv/kista'\\''s;id'");
+        assert_eq!(shell_quote("$(whoami)"), "'$(whoami)'");
+        assert!(validate_key("packs/aa/bb'cc").is_err());
+        assert!(validate_key("packs/aa/$(id)").is_err());
+        assert!(validate_key("packs/aa/bb;rm -rf /").is_err());
+        assert!(validate_key("packs/aa/bb cc").is_err());
     }
 }

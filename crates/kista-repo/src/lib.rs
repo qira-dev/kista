@@ -8,7 +8,7 @@
 pub mod remote_lock;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -883,6 +883,21 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                 continue;
                             }
                         };
+                        // Verify opened fd matches prior lstat (blocks symlink/file-swap TOCTOU).
+                        let opened_meta = match f.metadata() {
+                            Ok(m) => FileMeta::from_std(&m),
+                            Err(_) => {
+                                warnings_count += 1;
+                                continue;
+                            }
+                        };
+                        if opened_meta.kind != EntryKind::Regular
+                            || opened_meta.dev != fm.dev
+                            || opened_meta.ino != fm.ino
+                        {
+                            warnings_count += 1;
+                            continue;
+                        }
                         let extents = detect_sparse_extents(&f, fm.size);
                         let is_sparse = extents.len() > 1
                             || (extents.len() == 1
@@ -1068,8 +1083,41 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
         fs::create_dir_all(target_dir)?;
 
+        // Pre-validate manifest against symlink write-through escape:
+        // collect every symlink path and reject any entry that traverses through a symlink.
+        let mut symlink_paths: BTreeSet<Vec<Vec<u8>>> = BTreeSet::new();
+        for entry in &manifest.files {
+            if EntryKind::from_u8(entry.kind) == EntryKind::Symlink {
+                symlink_paths.insert(entry.segments.clone());
+            }
+        }
+        for entry in &manifest.files {
+            for prefix_len in 1..entry.segments.len() {
+                let prefix = entry.segments[..prefix_len].to_vec();
+                if symlink_paths.contains(&prefix) {
+                    return Err(RepoError::CorruptPack(format!(
+                        "unsafe manifest: entry traverses symlink component '{}'",
+                        segments_to_pathbuf(&prefix)?.display()
+                    )));
+                }
+            }
+        }
+
+        // Open target_dir itself with O_DIRECTORY | O_NOFOLLOW to anchor dirfd traversal.
+        #[cfg(unix)]
+        let root_dirfd = {
+            use rustix::fs::{open, Mode, OFlags};
+            open(
+                target_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?
+        };
+
         let mut dirs_postorder: Vec<(PathBuf, SnapshotFileEntry)> = Vec::new();
         let mut hardlinks: Vec<(PathBuf, PathBuf, SnapshotFileEntry)> = Vec::new();
+        let mut deferred_symlinks: Vec<(PathBuf, SnapshotFileEntry)> = Vec::new();
         let mut restored_count = 0u64;
 
         for f in manifest.files {
@@ -1079,52 +1127,30 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 
             match kind {
                 EntryKind::Directory => {
+                    #[cfg(unix)]
+                    let _ = ensure_subdir_nofollow(&root_dirfd, &f.segments)?;
+                    #[cfg(not(unix))]
                     fs::create_dir_all(&dest)?;
                     dirs_postorder.push((dest, f));
                     restored_count += 1;
                 }
                 EntryKind::Symlink => {
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    if let Some(raw_target) = &f.symlink_target {
-                        #[cfg(unix)]
-                        {
-                            use std::ffi::OsStr;
-                            use std::os::unix::ffi::OsStrExt;
-                            use std::os::unix::fs::symlink;
-                            if dest.exists() || dest.symlink_metadata().is_ok() {
-                                let _ = fs::remove_file(&dest);
-                            }
-                            symlink(OsStr::from_bytes(raw_target), &dest)?;
-                        }
-                        #[cfg(not(unix))]
-                        let _ = raw_target;
-                    }
-                    restore_ownership_mode_xattr(
-                        &dest,
-                        f.uid,
-                        f.gid,
-                        f.mode,
-                        &f.xattrs,
-                        true,
-                        allow_lossy_metadata,
-                    )?;
-                    set_file_times_ns(
-                        &dest,
-                        f.atime_sec,
-                        f.atime_nsec,
-                        f.mtime_sec,
-                        f.mtime_nsec,
-                        allow_lossy_metadata,
-                    )?;
-                    restored_count += 1;
+                    // Defer symlink creation until after regular files, dirs, and hardlinks.
+                    deferred_symlinks.push((dest, f));
                 }
                 EntryKind::Fifo => {
+                    #[cfg(unix)]
+                    if f.segments.len() > 1 {
+                        let _ = ensure_subdir_nofollow(
+                            &root_dirfd,
+                            &f.segments[..f.segments.len() - 1],
+                        )?;
+                    }
+                    #[cfg(not(unix))]
                     if let Some(parent) = dest.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    if dest.exists() {
+                    if dest.symlink_metadata().is_ok() {
                         let _ = fs::remove_file(&dest);
                     }
                     create_fifo(&dest, f.mode)?;
@@ -1140,15 +1166,37 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                     restored_count += 1;
                 }
                 EntryKind::Socket | EntryKind::BlockDevice | EntryKind::CharDevice => {
-                    // Unprivileged restores cannot create device nodes; skipped cleanly in M2 user mode.
+                    if !allow_lossy_metadata {
+                        return Err(RepoError::Meta(MetaError::Metadata(format!(
+                            "cannot restore special node '{}' without root privileges",
+                            rel.display()
+                        ))));
+                    }
                     restored_count += 1;
                 }
                 EntryKind::Regular => {
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
                     if let Some(hl_segs) = &f.hardlink_target {
                         let hl_rel = segments_to_pathbuf(hl_segs)?;
+                        // Reject hardlink targets traversing a manifest symlink.
+                        for prefix_len in 1..=hl_segs.len() {
+                            if symlink_paths.contains(&hl_segs[..prefix_len]) {
+                                return Err(RepoError::CorruptPack(
+                                    "unsafe manifest: hardlink target references symlink"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        #[cfg(unix)]
+                        if f.segments.len() > 1 {
+                            let _ = ensure_subdir_nofollow(
+                                &root_dirfd,
+                                &f.segments[..f.segments.len() - 1],
+                            )?;
+                        }
+                        #[cfg(not(unix))]
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
                         hardlinks.push((target_dir.join(hl_rel), dest, f));
                         continue;
                     }
@@ -1179,40 +1227,87 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         file_bytes.extend_from_slice(&plain);
                     }
 
-                    // Write via mode-0600 temporary file -> fsync -> atomic rename
-                    let tmp_path = dest.with_file_name(format!(
-                        ".{}.{:x}.restore.tmp",
-                        dest.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-                        std::process::id()
-                    ));
-                    let mut opts = OpenOptions::new();
-                    opts.write(true).create(true).truncate(true);
+                    // Walk parent directories strictly via dirfd + openat(O_DIRECTORY | O_NOFOLLOW)
+                    // and publish via O_CREAT|O_EXCL|O_NOFOLLOW temp file -> fsync -> renameat.
+                    let tmp_name = format!(
+                        ".kista.{:x}.{}.restore.tmp",
+                        std::process::id(),
+                        restored_count
+                    );
                     #[cfg(unix)]
                     {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        opts.mode(0o600);
-                    }
-                    let mut out = opts.open(&tmp_path)?;
-                    if !f.sparse_extents.is_empty() {
-                        out.set_len(f.size)?;
-                        let mut cursor = 0usize;
-                        for &(off, len) in &f.sparse_extents {
-                            let end = cursor + len as usize;
-                            if end > file_bytes.len() {
-                                return Err(RepoError::CorruptPack(
-                                    "sparse extent exceeds restored payload".to_string(),
-                                ));
+                        use rustix::fs::{openat, renameat, Mode, OFlags};
+                        let parent_fd = if f.segments.len() > 1 {
+                            Some(ensure_subdir_nofollow(
+                                &root_dirfd,
+                                &f.segments[..f.segments.len() - 1],
+                            )?)
+                        } else {
+                            None
+                        };
+                        let dir_ref = parent_fd.as_ref().unwrap_or(&root_dirfd);
+                        let leaf = f.segments.last().ok_or_else(|| {
+                            RepoError::CorruptPack("empty regular entry path".to_string())
+                        })?;
+                        let leaf_os = std::ffi::OsStr::from_bytes(leaf);
+                        use std::os::unix::ffi::OsStrExt;
+                        let fd = openat(
+                            dir_ref,
+                            tmp_name.as_str(),
+                            OFlags::WRONLY
+                                | OFlags::CREATE
+                                | OFlags::EXCL
+                                | OFlags::NOFOLLOW
+                                | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o600),
+                        )
+                        .map_err(|e| {
+                            RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()))
+                        })?;
+                        let mut out = fs::File::from(fd);
+                        if !f.sparse_extents.is_empty() {
+                            out.set_len(f.size)?;
+                            let mut cursor = 0usize;
+                            for &(off, len) in &f.sparse_extents {
+                                let len_usize = usize::try_from(len).map_err(|_| {
+                                    RepoError::CorruptPack("sparse extent length overflow".into())
+                                })?;
+                                let end = cursor.checked_add(len_usize).ok_or_else(|| {
+                                    RepoError::CorruptPack("sparse extent cursor overflow".into())
+                                })?;
+                                if end > file_bytes.len() {
+                                    return Err(RepoError::CorruptPack(
+                                        "sparse extent exceeds restored payload".to_string(),
+                                    ));
+                                }
+                                out.seek(SeekFrom::Start(off))?;
+                                out.write_all(&file_bytes[cursor..end])?;
+                                cursor = end;
                             }
-                            out.seek(SeekFrom::Start(off))?;
-                            out.write_all(&file_bytes[cursor..end])?;
-                            cursor = end;
+                        } else {
+                            out.write_all(&file_bytes)?;
                         }
-                    } else {
-                        out.write_all(&file_bytes)?;
+                        out.sync_all()?;
+                        drop(out);
+                        renameat(dir_ref, tmp_name.as_str(), dir_ref, leaf_os).map_err(|e| {
+                            RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()))
+                        })?;
                     }
-                    out.sync_all()?;
-                    drop(out);
-                    fs::rename(&tmp_path, &dest)?;
+                    #[cfg(not(unix))]
+                    {
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let tmp_path = dest.with_file_name(&tmp_name);
+                        let mut out = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&tmp_path)?;
+                        out.write_all(&file_bytes)?;
+                        out.sync_all()?;
+                        drop(out);
+                        fs::rename(&tmp_path, &dest)?;
+                    }
 
                     restore_ownership_mode_xattr(
                         &dest,
@@ -1238,10 +1333,59 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 
         // Create hardlinks after target regular files exist
         for (src_path, dst_path, _f) in hardlinks {
-            if dst_path.exists() {
+            if dst_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&dst_path);
             }
             fs::hard_link(&src_path, &dst_path)?;
+            restored_count += 1;
+        }
+
+        // Second pass: create symlinks only after all regular files, dirs, and hardlinks exist.
+        for (dest, f) in deferred_symlinks {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{symlinkat, unlinkat, AtFlags};
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                let parent_fd = if f.segments.len() > 1 {
+                    Some(ensure_subdir_nofollow(
+                        &root_dirfd,
+                        &f.segments[..f.segments.len() - 1],
+                    )?)
+                } else {
+                    None
+                };
+                let dir_ref = parent_fd.as_ref().unwrap_or(&root_dirfd);
+                let leaf = f.segments.last().ok_or_else(|| {
+                    RepoError::CorruptPack("empty symlink entry path".to_string())
+                })?;
+                let leaf_os = OsStr::from_bytes(leaf);
+                if let Some(raw_target) = &f.symlink_target {
+                    let _ = unlinkat(dir_ref, leaf_os, AtFlags::empty());
+                    symlinkat(OsStr::from_bytes(raw_target), dir_ref, leaf_os).map_err(|e| {
+                        RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()))
+                    })?;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &dest;
+            restore_ownership_mode_xattr(
+                &dest,
+                f.uid,
+                f.gid,
+                f.mode,
+                &f.xattrs,
+                true,
+                allow_lossy_metadata,
+            )?;
+            set_file_times_ns(
+                &dest,
+                f.atime_sec,
+                f.atime_nsec,
+                f.mtime_sec,
+                f.mtime_nsec,
+                allow_lossy_metadata,
+            )?;
             restored_count += 1;
         }
 
@@ -1285,8 +1429,81 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         Ok((snaps.len(), live))
     }
 
+    /// Load raw decoded index files paired with their object keys, sorted oldest -> newest.
+    fn load_index_files(&self) -> Result<Vec<(String, IndexFile)>, RepoError> {
+        let idx_key = self.master_key.derive_subkey(BlobKind::Index);
+        let mut loaded: Vec<(i64, String, IndexFile)> = Vec::new();
+        for key in self.backend.list("index/")? {
+            let env = self.backend.get(&key)?;
+            let id_hex = key.trim_start_matches("index/");
+            let mut obj_id = [0u8; 32];
+            hex::decode_to_slice(id_hex, &mut obj_id)
+                .map_err(|_| RepoError::CorruptPack(format!("bad index id: {id_hex}")))?;
+            let opened = open(
+                &idx_key,
+                &self.config.repo_id,
+                BlobKind::Index,
+                &obj_id,
+                &env,
+            )?;
+            let idx: IndexFile = cbor_decode(&opened.plaintext)?;
+            loaded.push((idx.created_at_ns, key, idx));
+        }
+        loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(loaded.into_iter().map(|(_, k, i)| (k, i)).collect())
+    }
+
+    /// Write a consolidated index containing only entries pointing to live packs.
+    fn write_consolidated_index(
+        &self,
+        live_entries: &BTreeMap<[u8; 32], ChunkLoc>,
+    ) -> Result<(), RepoError> {
+        if live_entries.is_empty() {
+            return Ok(());
+        }
+        let mut pack_list: Vec<[u8; 32]> = Vec::new();
+        let mut pack_pos: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+        let mut chunks: Vec<IndexChunkRecord> = Vec::with_capacity(live_entries.len());
+        for (cid, loc) in live_entries {
+            let idx = *pack_pos.entry(loc.pack_id).or_insert_with(|| {
+                let pos = pack_list.len() as u32;
+                pack_list.push(loc.pack_id);
+                pos
+            });
+            chunks.push(IndexChunkRecord {
+                chunk_id: *cid,
+                pack_index: idx,
+                offset: loc.offset,
+                stored_len: loc.stored_len,
+                plain_len: loc.plain_len,
+                flags: loc.flags,
+            });
+        }
+        let index_file = IndexFile {
+            version: 1,
+            created_at_ns: now_ns(),
+            packs: pack_list,
+            chunks,
+        };
+        let index_cbor = cbor_encode(&index_file)?;
+        let index_id = blake3_hash(&index_cbor);
+        let index_key = self.master_key.derive_subkey(BlobKind::Index);
+        let index_env = seal(
+            &index_key,
+            &self.config.repo_id,
+            BlobKind::Index,
+            FLAG_METADATA,
+            &index_id,
+            &index_cbor,
+        )?;
+        self.backend
+            .put_atomic(&format!("index/{}", hex::encode(index_id)), &index_env)?;
+        Ok(())
+    }
+
     /// Two-phase safe `prune`: removes only completely unreferenced packfiles.
-    /// Enforces a zero-delete guard when no snapshots exist and defaults to `dry_run = true`.
+    /// Fails closed when snapshots exist but `index/` is empty/missing or incomplete.
+    /// Rewrites consolidated index and removes obsolete index files strictly BEFORE deleting packs.
     pub fn prune(&self, _grace_hours: u64, dry_run: bool) -> Result<PruneReport, RepoError> {
         let (snap_count, live_chunks) = self.live_chunk_ids()?;
         let pack_keys = self.backend.list("packs/")?;
@@ -1296,26 +1513,73 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             ));
         }
 
+        let index_files = self.load_index_files()?;
         let index = self.load_index_map()?;
+
+        // Fail closed if live chunks exist but index is empty/missing or incomplete!
+        if !live_chunks.is_empty() && index.is_empty() {
+            return Err(RepoError::UnsafeReclaim(
+                "index/ is empty or missing while snapshots reference live chunks; run index rebuild first".to_string(),
+            ));
+        }
         let mut live_packs = BTreeSet::new();
         for cid in &live_chunks {
-            if let Some(loc) = index.get(cid) {
-                live_packs.insert(pack_key(&loc.pack_id));
+            let loc = index.get(cid).ok_or_else(|| {
+                RepoError::UnsafeReclaim(format!(
+                    "live chunk {} missing from index; refusing to prune",
+                    hex::encode(cid)
+                ))
+            })?;
+            let pk = pack_key(&loc.pack_id);
+            live_packs.insert(pk);
+        }
+        for pk in &live_packs {
+            if !pack_keys.contains(pk) {
+                return Err(RepoError::UnsafeReclaim(format!(
+                    "live pack {pk} referenced by snapshot is missing from storage; refusing to prune"
+                )));
             }
         }
 
-        let mut unreferenced = Vec::new();
+        let mut unreferenced: BTreeSet<String> = BTreeSet::new();
         let mut reclaimed_bytes = 0u64;
         for pk in &pack_keys {
             if !live_packs.contains(pk) {
                 let len = self.backend.len(pk).unwrap_or(0);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(len);
-                unreferenced.push(pk.clone());
+                unreferenced.insert(pk.clone());
             }
         }
 
         let mut deleted = 0usize;
-        if !dry_run {
+        if !dry_run && !unreferenced.is_empty() {
+            // Identify obsolete index files referencing any pack we are about to delete.
+            let obsolete_idx_keys: Vec<String> = index_files
+                .iter()
+                .filter(|(_, idx)| {
+                    idx.packs
+                        .iter()
+                        .any(|pid| unreferenced.contains(&pack_key(pid)))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+
+            if !obsolete_idx_keys.is_empty() {
+                // 1. Write new consolidated index containing ONLY live chunks in live packs.
+                let live_index_entries: BTreeMap<[u8; 32], ChunkLoc> = index
+                    .into_iter()
+                    .filter(|(cid, loc)| {
+                        live_chunks.contains(cid) && live_packs.contains(&pack_key(&loc.pack_id))
+                    })
+                    .collect();
+                self.write_consolidated_index(&live_index_entries)?;
+                // 2. Delete obsolete index files pointing to dead packs BEFORE deleting those packs.
+                for ik in &obsolete_idx_keys {
+                    self.backend.delete(ik)?;
+                }
+            }
+
+            // 3. Finally delete unreferenced packfiles.
             for pk in &unreferenced {
                 self.backend.delete(pk)?;
                 deleted += 1;
@@ -1333,7 +1597,8 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
     }
 
     /// Safe `repack`: rewrites packfiles whose dead byte percentage >= `dead_threshold_pct`
-    /// into fresh immutable packs and commits the new index BEFORE removing old packs.
+    /// into fresh immutable packs, writes consolidated index, removes obsolete index files,
+    /// and ONLY THEN deletes old packs.
     pub fn repack(&self, dead_threshold_pct: u8, dry_run: bool) -> Result<RepackReport, RepoError> {
         let (snap_count, live_chunks) = self.live_chunk_ids()?;
         let pack_keys = self.backend.list("packs/")?;
@@ -1348,7 +1613,14 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             });
         }
 
+        let index_files = self.load_index_files()?;
         let index = self.load_index_map()?;
+        if !live_chunks.is_empty() && index.is_empty() {
+            return Err(RepoError::UnsafeReclaim(
+                "index/ is empty or missing while snapshots reference live chunks; refusing to repack".to_string(),
+            ));
+        }
+
         let mut live_by_pack: BTreeMap<String, Vec<([u8; 32], ChunkLoc)>> = BTreeMap::new();
         let mut total_by_pack: BTreeMap<String, u64> = BTreeMap::new();
         for (cid, loc) in &index {
@@ -1362,7 +1634,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             }
         }
 
-        let mut candidates = Vec::new();
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
         let mut reclaimed_est = 0u64;
         for pk in &pack_keys {
             let total = *total_by_pack.get(pk).unwrap_or(&0);
@@ -1376,7 +1648,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             let dead_bytes = total.saturating_sub(live_bytes);
             let dead_pct = (dead_bytes.saturating_mul(100)) / total;
             if dead_pct >= dead_threshold_pct as u64 && live_bytes > 0 {
-                candidates.push(pk.clone());
+                candidates.insert(pk.clone());
                 reclaimed_est = reclaimed_est.saturating_add(dead_bytes);
             }
         }
@@ -1398,6 +1670,31 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             if !pending.is_empty() {
                 let (_, written) = self.write_pack_and_index(pending)?;
                 new_pack_bytes = written;
+            }
+            // Reload merged index (now points live chunks to the new pack),
+            // write consolidated live-only index, and delete obsolete index files
+            // referencing the old candidate packs BEFORE deleting those packs.
+            let obsolete_idx_keys: Vec<String> = index_files
+                .iter()
+                .filter(|(_, idx)| {
+                    idx.packs
+                        .iter()
+                        .any(|pid| candidates.contains(&pack_key(pid)))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !obsolete_idx_keys.is_empty() {
+                let merged = self.load_index_map()?;
+                let live_only: BTreeMap<[u8; 32], ChunkLoc> = merged
+                    .into_iter()
+                    .filter(|(cid, loc)| {
+                        live_chunks.contains(cid) && !candidates.contains(&pack_key(&loc.pack_id))
+                    })
+                    .collect();
+                self.write_consolidated_index(&live_only)?;
+                for ik in &obsolete_idx_keys {
+                    self.backend.delete(ik)?;
+                }
             }
             for pk in &candidates {
                 self.backend.delete(pk)?;
@@ -1462,8 +1759,24 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         }
 
         let (_, live_chunks) = self.live_chunk_ids()?;
-        let index: Vec<_> = self
-            .load_index_map()?
+        let loaded_index = self.load_index_map()?;
+        if !live_chunks.is_empty() && loaded_index.is_empty() {
+            report.ok = false;
+            report.errors.push(
+                "index/ is empty or missing while snapshots reference live chunks".to_string(),
+            );
+        } else {
+            for cid in &live_chunks {
+                if !loaded_index.contains_key(cid) {
+                    report.ok = false;
+                    report.errors.push(format!(
+                        "live chunk missing from index: {}",
+                        hex::encode(cid)
+                    ));
+                }
+            }
+        }
+        let index: Vec<_> = loaded_index
             .into_iter()
             .filter(|(cid, _)| live_chunks.contains(cid))
             .collect();
@@ -1534,6 +1847,46 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         }
         Ok(report)
     }
+}
+
+/// Walk/create relative directory segments strictly via `dirfd + openat(..., O_DIRECTORY | O_NOFOLLOW)`
+/// so a symlink anywhere inside `target_dir` can never redirect extraction outside `target_dir`.
+#[cfg(unix)]
+fn ensure_subdir_nofollow(
+    root: &std::os::fd::OwnedFd,
+    segments: &[Vec<u8>],
+) -> Result<std::os::fd::OwnedFd, RepoError> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut cur = openat(
+        root,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+
+    for seg in segments {
+        let os = OsStr::from_bytes(seg);
+        match mkdirat(&cur, os, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => {
+                return Err(RepoError::Io(std::io::Error::from_raw_os_error(
+                    e.raw_os_error(),
+                )));
+            }
+        }
+        cur = openat(
+            &cur,
+            os,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+    }
+    Ok(cur)
 }
 
 // ==================== FIXED-SIZE SERDE BYTE HELPERS ====================
@@ -1862,6 +2215,163 @@ mod tests {
         );
         let vr = repo.verify_all().expect("verify");
         assert!(vr.ok);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch1_empty_index_prune_fails_closed_and_verify_fails() {
+        let tmp = std::env::temp_dir().join(format!("kista_b1_empty_idx_{}", std::process::id()));
+        let src = tmp.join("src");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("a.bin"), vec![0x42u8; 2048]).expect("write a");
+
+        let backend = MemoryBackend::new();
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let _snap = repo.backup_dir(&src).expect("backup");
+        let packs_before = backend.list("packs/").expect("list packs");
+        assert!(!packs_before.is_empty());
+
+        // Simulate lost/empty index/
+        for ik in backend.list("index/").expect("list idx") {
+            backend.delete(&ik).expect("del idx");
+        }
+
+        // Prune MUST fail closed and keep all live packs intact.
+        assert!(repo.prune(0, false).is_err());
+        assert_eq!(
+            backend.list("packs/").expect("list packs").len(),
+            packs_before.len()
+        );
+
+        // Verify MUST NOT report ok=true with chunks_checked=0 when snapshots exist.
+        let vr = repo.verify_sample(100).expect("verify");
+        assert!(!vr.ok);
+        assert_eq!(vr.chunks_checked, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch1_prune_cleans_obsolete_index_so_rebackup_succeeds() {
+        let tmp = std::env::temp_dir().join(format!("kista_b1_stale_idx_{}", std::process::id()));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir src");
+        let data_a = vec![0xAAu8; 2048];
+        let data_b = vec![0xBBu8; 2048];
+        fs::write(src.join("a.bin"), &data_a).expect("write a");
+
+        let backend = MemoryBackend::new();
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let snap1 = repo.backup_dir(&src).expect("snap1");
+
+        // Replace A with B, delete snap1, then prune A's pack.
+        fs::remove_file(src.join("a.bin")).expect("rm a");
+        fs::write(src.join("b.bin"), &data_b).expect("write b");
+        let _snap2 = repo.backup_dir(&src).expect("snap2");
+        backend
+            .delete(&format!("snapshots/{}", snap1.snapshot_id))
+            .expect("del snap1");
+
+        let pr = repo.prune(0, false).expect("prune");
+        assert_eq!(pr.packs_deleted, 1);
+
+        // Re-backing up A must NOT dedup against dead pack A.
+        fs::write(src.join("a.bin"), &data_a).expect("rewrite a");
+        let snap3 = repo.backup_dir(&src).expect("snap3");
+        repo.restore(&snap3.snapshot_id[0..8], &dst)
+            .expect("restore snap3");
+        assert_eq!(fs::read(dst.join("a.bin")).expect("read a"), data_a);
+        assert!(repo.verify_all().expect("verify").ok);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch1_restore_rejects_symlink_write_through_escape() {
+        let tmp =
+            std::env::temp_dir().join(format!("kista_b1_symlink_escape_{}", std::process::id()));
+        let outside = tmp.join("outside");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let backend = MemoryBackend::new();
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+
+        // Craft malicious manifest: Symlink("linkdir" -> outside) + Regular("linkdir/escaped.txt")
+        let manifest = SnapshotManifest {
+            version: 1,
+            created_at_ns: now_ns(),
+            host: "test".to_string(),
+            source_root: "/src".to_string(),
+            files_total: 2,
+            logical_bytes: 0,
+            warnings_count: 0,
+            files: vec![
+                SnapshotFileEntry {
+                    segments: vec![b"linkdir".to_vec()],
+                    size: 0,
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    chunks: Vec::new(),
+                    kind: EntryKind::Symlink as u8,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    rdev_major: 0,
+                    rdev_minor: 0,
+                    symlink_target: Some(os_str_to_bytes(outside.as_os_str())),
+                    hardlink_target: None,
+                    xattrs: Vec::new(),
+                    sparse_extents: Vec::new(),
+                },
+                SnapshotFileEntry {
+                    segments: vec![b"linkdir".to_vec(), b"escaped.txt".to_vec()],
+                    size: 0,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    chunks: Vec::new(),
+                    kind: EntryKind::Regular as u8,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    rdev_major: 0,
+                    rdev_minor: 0,
+                    symlink_target: None,
+                    hardlink_target: None,
+                    xattrs: Vec::new(),
+                    sparse_extents: Vec::new(),
+                },
+            ],
+        };
+        let cbor = cbor_encode(&manifest).expect("encode");
+        let snap_id = blake3_hash(&cbor);
+        let snap_key = repo.master_key.derive_subkey(BlobKind::Snapshot);
+        let env = seal(
+            &snap_key,
+            &repo.config.repo_id,
+            BlobKind::Snapshot,
+            FLAG_METADATA,
+            &snap_id,
+            &cbor,
+        )
+        .expect("seal");
+        let snap_hex = hex::encode(snap_id);
+        backend
+            .put_atomic(&format!("snapshots/{snap_hex}"), &env)
+            .expect("put snap");
+
+        let res = repo.restore_with_options(&snap_hex[0..8], &dst, true);
+        assert!(res.is_err(), "restore must reject symlink traversal");
+        assert!(!outside.join("escaped.txt").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -347,7 +347,7 @@ pub fn restore_ownership_mode_xattr(
     is_symlink: bool,
     allow_lossy: bool,
 ) -> Result<(), MetaError> {
-    use rustix::fs::{chownat, AtFlags, Gid, Uid, CWD};
+    use rustix::fs::{chownat, AtFlags, Gid, Mode, Uid, CWD};
     // 1. chown first (do not follow symlinks)
     let chown_res = chownat(
         CWD,
@@ -357,18 +357,24 @@ pub fn restore_ownership_mode_xattr(
         AtFlags::SYMLINK_NOFOLLOW,
     );
     if let Err(e) = chown_res {
-        if !allow_lossy && e != rustix::io::Errno::PERM {
+        if !allow_lossy {
             return Err(MetaError::Metadata(format!(
                 "chown '{}' failed: {e}",
                 path.display()
             )));
         }
     }
-    // 2. chmod second (symlinks do not carry independent POSIX mode on Linux)
+    // 2. chmod second (symlinks do not carry independent POSIX mode on Linux;
+    //    open with O_NOFOLLOW + fchmod avoids Linux fchmodat(AT_SYMLINK_NOFOLLOW) EOPNOTSUPP).
     if !is_symlink {
-        use std::os::unix::fs::PermissionsExt;
-        let chmod_res =
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+        use rustix::fs::{fchmod, openat, OFlags};
+        let chmod_res = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .and_then(|fd| fchmod(&fd, Mode::from_raw_mode((mode & 0o7777) as _)));
         if let Err(e) = chmod_res {
             if !allow_lossy {
                 return Err(MetaError::Metadata(format!(
@@ -389,11 +395,7 @@ pub fn restore_ownership_mode_xattr(
                 continue;
             };
             if let Err(e) = lsetxattr(path, cstr, v, XattrFlags::empty()) {
-                if !allow_lossy
-                    && e != rustix::io::Errno::NOTSUP
-                    && e != rustix::io::Errno::OPNOTSUPP
-                    && e != rustix::io::Errno::PERM
-                {
+                if !allow_lossy {
                     return Err(MetaError::Metadata(format!(
                         "setxattr '{}' failed: {e}",
                         path.display()
@@ -483,8 +485,8 @@ pub fn create_fifo(_path: &Path, _mode: u32) -> Result<(), MetaError> {
     Ok(())
 }
 
-/// Execute a pre/post backup hook directly (no shell interpolation!) with secret env scrubbing
-/// and a hard wall-clock timeout.
+/// Execute a pre/post backup hook directly (no shell interpolation!) with a strict
+/// environment allowlist (zero secret leakage) and process-group timeout termination.
 pub fn run_hook_execve(
     argv: &[String],
     timeout: Duration,
@@ -497,21 +499,23 @@ pub fn run_hook_execve(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .env_clear();
 
-    // Scrub sensitive credentials from hook environment
-    for var in [
-        "KISTA_PASSWORD",
-        "KISTA_RECOVERY_KEY",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "RCLONE_CONFIG_PASS",
-        "SSH_AUTH_SOCK",
-    ] {
-        cmd.env_remove(var);
+    // Strict allowlist: never leak KISTA_*, AWS_*, S3_*, SSH_*, WEBDAV_*, or other secrets.
+    for var in ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"] {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     let mut child = cmd
@@ -530,6 +534,20 @@ pub fn run_hook_execve(
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    {
+                        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                            let _ = rustix::process::kill_process_group(
+                                pid,
+                                rustix::process::Signal::TERM,
+                            );
+                            std::thread::sleep(Duration::from_millis(200));
+                            let _ = rustix::process::kill_process_group(
+                                pid,
+                                rustix::process::Signal::KILL,
+                            );
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(MetaError::HookFailed(format!(
@@ -702,5 +720,21 @@ mod tests {
             &[],
         );
         assert!(timeout.is_err());
+
+        // Strict allowlist blocks AWS_ACCESS_KEY_ID and KISTA_SERVE_TOKEN even when set in parent env.
+        std::env::set_var("AWS_ACCESS_KEY_ID", "test-secret-aws");
+        std::env::set_var("KISTA_SERVE_TOKEN", "test-secret-serve");
+        let env_check = run_hook_execve(
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "test -z \"$AWS_ACCESS_KEY_ID\" && test -z \"$KISTA_SERVE_TOKEN\"".to_string(),
+            ],
+            Duration::from_secs(5),
+            &[],
+        );
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::remove_var("KISTA_SERVE_TOKEN");
+        assert!(env_check.is_ok());
     }
 }

@@ -17,7 +17,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -26,6 +26,7 @@ use kista_backend::{BackendError, LocalBackend, StorageBackend};
 use thiserror::Error;
 
 pub const MAX_UPLOAD_BYTES: u64 = 80 * 1024 * 1024; // 80 MiB hard cap
+pub const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -266,7 +267,8 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServeConfig>, backend: Arc<Loca
         return;
     };
 
-    let mut content_len: u64 = 0;
+    let mut content_len: Option<u64> = None;
+    let mut transfer_encoding: Option<String> = None;
     let mut auth_hdr: Option<String> = None;
     let mut role_hdr: Option<String> = None;
     let mut range_hdr: Option<String> = None;
@@ -298,14 +300,36 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServeConfig>, backend: Arc<Loca
                         );
                         return;
                     };
-                    content_len = n;
+                    if let Some(prev) = content_len {
+                        if prev != n {
+                            write_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "text/plain",
+                                b"conflicting content-length headers\n",
+                            );
+                            return;
+                        }
+                    }
+                    content_len = Some(n);
                 }
+                "transfer-encoding" => transfer_encoding = Some(val.to_ascii_lowercase()),
                 "authorization" => auth_hdr = Some(val.to_string()),
                 "x-kista-role" => role_hdr = Some(val.to_string()),
                 "range" => range_hdr = Some(val.to_string()),
                 _ => {}
             }
         }
+    }
+
+    if transfer_encoding.is_some() && content_len.is_some() {
+        write_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"ambiguous transfer-encoding and content-length\n",
+        );
+        return;
     }
 
     if raw_target == "/healthz" && (method == "GET" || method == "HEAD") {
@@ -445,6 +469,33 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServeConfig>, backend: Arc<Loca
                 );
                 return;
             }
+            if transfer_encoding.is_some() {
+                write_response(
+                    &mut stream,
+                    "501 Not Implemented",
+                    "text/plain",
+                    b"chunked transfer-encoding not supported\n",
+                );
+                return;
+            }
+            let Some(content_len) = content_len else {
+                write_response(
+                    &mut stream,
+                    "411 Length Required",
+                    "text/plain",
+                    b"content-length required for PUT\n",
+                );
+                return;
+            };
+            if content_len == 0 && is_immutable_key(&key) {
+                write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"empty immutable object rejected\n",
+                );
+                return;
+            }
             if content_len > cfg.max_upload_bytes {
                 write_response(
                     &mut stream,
@@ -564,19 +615,28 @@ fn stream_upload_to_backend<R: Read>(
     file.sync_all()?;
     drop(file);
 
-    if is_immutable_key(key) && dest.exists() {
+    if is_immutable_key(key) {
+        // Atomic no-overwrite publish on POSIX: hard_link fails with EEXIST if dest already exists.
+        if let Err(e) = fs::hard_link(&tmp_path, &dest) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         let _ = fs::remove_file(&tmp_path);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "immutable object exists",
-        ));
+    } else {
+        fs::rename(&tmp_path, &dest)?;
     }
-    fs::rename(&tmp_path, &dest)?;
     if let Some(parent) = dest.parent() {
         let dir = File::open(parent)?;
         dir.sync_all()?;
     }
     Ok(())
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Run the append-only HTTP server until `shutdown` becomes `true`.
@@ -590,14 +650,30 @@ pub fn run_server(cfg: ServeConfig, shutdown: Arc<AtomicBool>) -> Result<(), Ser
     let listener = TcpListener::bind(cfg.bind_addr)?;
     listener.set_nonblocking(true)?;
     let cfg = Arc::new(cfg);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
+                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CONNS {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    write_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"server busy\n",
+                    );
+                    continue;
+                }
+                let guard = ConnGuard(Arc::clone(&active_conns));
                 let c = Arc::clone(&cfg);
                 let b = Arc::clone(&backend);
-                thread::spawn(move || handle_client(stream, c, b));
+                thread::spawn(move || {
+                    let _g = guard;
+                    handle_client(stream, c, b);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -761,6 +837,31 @@ mod tests {
             ),
         );
         assert!(r.starts_with("HTTP/1.1 204"), "expected 204: {r}");
+
+        // Batch 1: reject missing Content-Length (411), chunked (501), and ambiguous CL+TE (400)
+        let bad_path = format!("/packs/ef/{}", "e".repeat(64));
+        let r = send_raw(
+            addr,
+            &format!(
+                "PUT {bad_path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-append\r\n\r\n"
+            ),
+        );
+        assert!(r.starts_with("HTTP/1.1 411"), "expected 411: {r}");
+        let r = send_raw(
+            addr,
+            &format!(
+                "PUT {bad_path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-append\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        );
+        assert!(r.starts_with("HTTP/1.1 501"), "expected 501: {r}");
+        let r = send_raw(
+            addr,
+            &format!(
+                "PUT {bad_path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-append\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\ntest"
+            ),
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "expected 400: {r}");
+        assert!(!tmp.join(bad_path.trim_start_matches('/')).exists());
 
         stop.store(true, Ordering::Release);
         let _ = handle.join();

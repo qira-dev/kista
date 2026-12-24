@@ -70,13 +70,31 @@ pub trait StorageBackend: Send + Sync {
     }
 }
 
-/// Strictly validate a relative slash-separated repository key (no leading `/`, no `..`, no `\0`).
+/// Strictly validate a relative slash-separated repository key (no leading `/`, no `..`, no `\0`,
+/// strict safe charset `[a-zA-Z0-9._-/]`, max 512 bytes).
 pub fn validate_key(key: &str) -> Result<(), BackendError> {
-    if key.is_empty() || key.contains('\0') || key.starts_with('/') || key.contains('\\') {
+    if key.is_empty() || key.len() > 512 || key.starts_with('/') || key.ends_with('/') {
         return Err(BackendError::InvalidKey(
             key.to_string(),
-            "empty, absolute, NUL, or backslash".to_string(),
+            "empty, too long, or leading/trailing slash".to_string(),
         ));
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(BackendError::InvalidKey(
+            key.to_string(),
+            "contains disallowed character outside [a-zA-Z0-9._-/]".to_string(),
+        ));
+    }
+    for seg in key.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(BackendError::InvalidKey(
+                key.to_string(),
+                "empty or path traversal component".to_string(),
+            ));
+        }
     }
     for comp in Path::new(key).components() {
         match comp {

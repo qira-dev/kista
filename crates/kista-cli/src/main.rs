@@ -797,6 +797,40 @@ fn main() -> ExitCode {
             }
             let lp = lock_path(&repo);
             if lp.exists() {
+                #[cfg(unix)]
+                {
+                    let lock_file = match fs::OpenOptions::new().read(true).write(true).open(&lp) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("error: failed to open lock file for probe: {e}");
+                            return ExitCode::from(EXIT_FATAL);
+                        }
+                    };
+                    if let Err(e) = rustix::fs::flock(
+                        &lock_file,
+                        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                    ) {
+                        if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN {
+                            eprintln!(
+                                "error: lock file {} is actively held by a running process; refusing to unlink",
+                                lp.display()
+                            );
+                            return ExitCode::from(EXIT_LOCK_BUSY);
+                        }
+                        eprintln!("error: failed to probe advisory lock: {e}");
+                        return ExitCode::from(EXIT_FATAL);
+                    }
+                    // Verify inode still matches before unlinking while holding the exclusive flock.
+                    let open_meta = lock_file.metadata().ok();
+                    let path_meta = fs::symlink_metadata(&lp).ok();
+                    use std::os::unix::fs::MetadataExt;
+                    if let (Some(om), Some(pm)) = (open_meta, path_meta) {
+                        if om.dev() != pm.dev() || om.ino() != pm.ino() {
+                            eprintln!("error: lock file changed concurrently; refusing to unlink");
+                            return ExitCode::from(EXIT_LOCK_BUSY);
+                        }
+                    }
+                }
                 if let Err(e) = fs::remove_file(&lp) {
                     eprintln!("error: failed to remove lock file: {e}");
                     return ExitCode::from(EXIT_FATAL);
