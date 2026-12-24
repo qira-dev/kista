@@ -1,0 +1,167 @@
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach packages for (e.g. v2.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-packages:
+    name: Build Linux Release Packages (.tar.gz, .deb, .rpm, SHA256SUMS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Determine release tag & version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install musl & packaging tools (dpkg-deb, rpmbuild)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools rpm dpkg
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl
+
+      - name: Build static musl release binary
+        run: |
+          cargo build -p kista-cli --release --locked \
+            --target x86_64-unknown-linux-musl \
+            --features backend-webdav,serve-append
+          strip target/x86_64-unknown-linux-musl/release/kista
+          target/x86_64-unknown-linux-musl/release/kista --version
+
+      - name: Create portable .tar.gz archive
+        run: |
+          VER="${{ steps.meta.outputs.ver }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          NAME="kista-${TAG}-x86_64-unknown-linux-musl"
+          mkdir -p "dist/${NAME}"
+          cp target/x86_64-unknown-linux-musl/release/kista "dist/${NAME}/kista"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+          cp -r completions assets "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          rm -rf "dist/${NAME}"
+
+      - name: Create Debian/Ubuntu .deb package
+        run: |
+          VER="${{ steps.meta.outputs.ver }}"
+          BIN="target/x86_64-unknown-linux-musl/release/kista"
+          PKG="dist/deb/kista_${VER}_amd64"
+          mkdir -p "${PKG}/DEBIAN" \
+                   "${PKG}/usr/bin" \
+                   "${PKG}/usr/share/bash-completion/completions" \
+                   "${PKG}/usr/share/zsh/site-functions" \
+                   "${PKG}/usr/share/fish/vendor_completions.d" \
+                   "${PKG}/usr/share/doc/kista"
+          install -m 0755 "${BIN}" "${PKG}/usr/bin/kista"
+          install -m 0644 completions/kista.bash "${PKG}/usr/share/bash-completion/completions/kista"
+          install -m 0644 completions/kista.zsh "${PKG}/usr/share/zsh/site-functions/_kista"
+          install -m 0644 completions/kista.fish "${PKG}/usr/share/fish/vendor_completions.d/kista.fish"
+          install -m 0644 README.md LICENSE-MIT LICENSE-APACHE "${PKG}/usr/share/doc/kista/"
+          cat > "${PKG}/DEBIAN/control" <<EOF
+          Package: kista
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: qira-dev <https://github.com/qira-dev/kista>
+          Description: Pure-Rust, zero-rsync, content-addressed, encrypted backup CLI
+           Content-addressed, end-to-end encrypted Linux backup tool with pluggable
+           backends (local, S3, SFTP, WebDAV), FUSE mount, and append-only server.
+          EOF
+          dpkg-deb --build --root-owner-group "${PKG}" "dist/kista_${VER}_amd64.deb"
+          rm -rf dist/deb
+
+      - name: Create Fedora/AlmaLinux/RHEL .rpm package
+        run: |
+          VER="${{ steps.meta.outputs.ver }}"
+          BIN="${PWD}/target/x86_64-unknown-linux-musl/release/kista"
+          RPMROOT="${PWD}/dist/rpmbuild"
+          mkdir -p "${RPMROOT}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "${RPMROOT}/SPECS/kista.spec" <<EOF
+          Name:           kista
+          Version:        ${VER}
+          Release:        1%{?dist}
+          Summary:        Pure-Rust, zero-rsync, content-addressed, encrypted backup CLI
+          License:        MIT OR Apache-2.0
+          URL:            https://github.com/qira-dev/kista
+          BuildArch:      x86_64
+          %global debug_package %{nil}
+
+          %description
+          Pure-Rust, zero-rsync, content-addressed, end-to-end encrypted backup CLI
+          with pluggable backends (local, S3, SFTP, WebDAV), FUSE mount, and append-only server.
+
+          %install
+          install -Dm755 ${BIN} %{buildroot}/usr/bin/kista
+          install -Dm644 ${PWD}/completions/kista.bash %{buildroot}/usr/share/bash-completion/completions/kista
+          install -Dm644 ${PWD}/completions/kista.zsh %{buildroot}/usr/share/zsh/site-functions/_kista
+          install -Dm644 ${PWD}/completions/kista.fish %{buildroot}/usr/share/fish/vendor_completions.d/kista.fish
+          install -Dm644 ${PWD}/README.md %{buildroot}/usr/share/doc/kista/README.md
+          install -Dm644 ${PWD}/LICENSE-MIT %{buildroot}/usr/share/licenses/kista/LICENSE-MIT
+          install -Dm644 ${PWD}/LICENSE-APACHE %{buildroot}/usr/share/licenses/kista/LICENSE-APACHE
+
+          %files
+          /usr/bin/kista
+          /usr/share/bash-completion/completions/kista
+          /usr/share/zsh/site-functions/_kista
+          /usr/share/fish/vendor_completions.d/kista.fish
+          %doc /usr/share/doc/kista/README.md
+          %license /usr/share/licenses/kista/LICENSE-MIT
+          %license /usr/share/licenses/kista/LICENSE-APACHE
+          EOF
+          rpmbuild --define "_topdir ${RPMROOT}" -bb "${RPMROOT}/SPECS/kista.spec"
+          cp "${RPMROOT}"/RPMS/x86_64/*.rpm "dist/kista-${VER}-1.x86_64.rpm"
+          rm -rf "${RPMROOT}"
+
+      - name: Generate & verify SHA256SUMS + PKGBUILD
+        run: |
+          VER="${{ steps.meta.outputs.ver }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          TAR_SHA="$(sha256sum "dist/kista-${TAG}-x86_64-unknown-linux-musl.tar.gz" | awk '{print $1}')"
+          sed "s/^sha256sums=.*/sha256sums=('${TAR_SHA}')/" packaging/arch/PKGBUILD > dist/PKGBUILD
+          (
+            cd dist
+            sha256sum "kista-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
+                      "kista_${VER}_amd64.deb" \
+                      "kista-${VER}-1.x86_64.rpm" \
+                      "PKGBUILD" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "kista ${TAG}" \
+              --generate-notes
+          fi

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="kista">
+  <style>
+    .ink { fill: #0F172A; }
+    .frame { stroke: #0F172A; }
+    .accent { fill: #C2410C; }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #E2E8F0; }
+      .frame { stroke: #E2E8F0; }
+      .accent { fill: #E06C3A; }
+    }
+  </style>
+  <rect class="frame" x="7" y="7" width="50" height="50" rx="2" fill="none" stroke-width="5"/>
+  <rect class="ink" x="18" y="16" width="7" height="32"/>
+  <polygon class="accent" points="25,32 39,16 46,16 32,32"/>
+  <polygon class="ink" points="25,32 32,32 46,48 39,48"/>
+</svg>
