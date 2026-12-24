@@ -3,7 +3,7 @@
 _kista() {
   local -a commands
   commands=(
-    'init:Initialize a new encrypted local repository'
+    'init:Initialize a new encrypted repository (local, s3://, sftp://, https://, davs://)'
     'config-check:Validate a kista.toml configuration file'
     'plan:Scan a source directory and report dry-run backup size'
     'backup:Back up a local directory into an existing repository'
@@ -11,9 +11,9 @@ _kista() {
     'restore:Restore a snapshot into a target directory'
     'verify:Verify repository integrity (BLAKE3 + AEAD)'
     'prune:Two-phase safe prune of unreferenced packfiles (dry-run default)'
-    'repack:Safe repack of packfiles exceeding dead-space threshold'
+    'repack:Safe repack of packfiles exceeding dead-space threshold (dry-run default)'
     'unlock:Remove stale advisory lock files (--stale)'
-    'doctor:Inspect repository health and local permissions'
+    'doctor:Inspect repository health and permissions'
     'status:Show repository status summary'
     'mount:Mount a snapshot read-only via FUSE (--features mount)'
     'serve:Run append-only HTTP server (--features serve-append)'
@@ -23,6 +23,7 @@ _kista() {
   _arguments -C \
     '--json[Emit deterministic JSON on stdout]' \
     '--password-file[Read passphrase from 0600 file]:file:_files' \
+    '--config[Optional kista.toml configuration file]:file:_files' \
     '1:command:->cmd' \
     '*::arg:->args'
 
@@ -30,14 +31,19 @@ _kista() {
     cmd) _describe -t commands 'kista command' commands ;;
     args)
       case "$words[1]" in
-        init) _arguments '--repo[Repository path]:dir:_directories' '--password-file[Passphrase file]:file:_files' ;;
+        init) _arguments '--repo[Repository path or URI]:repo:_directories' ;;
         config-check) _arguments '--config[Config path]:file:_files' ;;
-        plan) _arguments '--source[Source dir]:dir:_directories' '*--exclude[Exclude pattern]:pattern' ;;
-        backup) _arguments '--repo[Repo path]:dir:_directories' '--source[Source dir]:dir:_directories' '*--exclude[Exclude pattern]:pattern' '--one-file-system' '--cross-file-systems' '--pre-hook[Pre hook]:file:_files' '--post-hook[Post hook]:file:_files' '--hook-timeout-secs[Hook timeout]:secs' '--release-lock-before-hook' ;;
-        restore) _arguments '--repo[Repo path]:dir:_directories' '--snapshot[Snapshot ID]:id' '--target[Target dir]:dir:_directories' '--allow-lossy-metadata' ;;
-        verify) _arguments '--repo[Repo path]:dir:_directories' '--sample[Percent 1..=100]:pct' ;;
-        mount) _arguments '--repo[Repo path]:dir:_directories' '--snapshot[Snapshot ID]:id' '--mountpoint[Mountpoint]:dir:_directories' '--cache-mib[LRU cache MiB]:mib' ;;
-        serve) _arguments '--data-dir[Data dir]:dir:_directories' '--bind[Bind addr]:addr' '--token-file[Token file]:file:_files' '--print-systemd-unit' ;;
+        plan) _arguments '--source[Source dir]:dir:_directories' ;;
+        backup) _arguments '--repo[Repo path or URI]:repo:_directories' '--source[Source dir]:dir:_directories' '--one-file-system' '--cross-file-systems' '*--exclude[Exclude pattern]:pattern' '*--pre-hook[Pre hook]:file:_files' '*--post-hook[Post hook]:file:_files' '--hook-timeout-secs[Hook timeout]:secs' '--release-lock-before-hook' ;;
+        snapshots) _arguments '--repo[Repo path or URI]:repo:_directories' ;;
+        restore) _arguments '--repo[Repo path or URI]:repo:_directories' '--snapshot[Snapshot ID]:id' '--target[Target dir]:dir:_directories' '--allow-lossy-metadata' '--strict-metadata' ;;
+        verify) _arguments '--repo[Repo path or URI]:repo:_directories' '--sample[Percent 1..=100]:pct' ;;
+        prune) _arguments '--repo[Repo path or URI]:repo:_directories' '--grace-hours[Minimum grace hours]:hours' '--apply' ;;
+        repack) _arguments '--repo[Repo path or URI]:repo:_directories' '--dead-threshold[Dead byte percent 1..=100]:pct' '--apply' ;;
+        unlock) _arguments '--repo[Repo path or URI]:repo:_directories' '--stale' ;;
+        doctor|status) _arguments '--repo[Repo path or URI]:repo:_directories' ;;
+        mount) _arguments '--repo[Repo path or URI]:repo:_directories' '--snapshot[Snapshot ID]:id' '--mountpoint[Mountpoint]:dir:_directories' ;;
+        serve) _arguments '--repo[Repo dir]:dir:_directories' '--bind[Bind addr]:addr' '--token-env[Bearer token env var]:env' '--print-systemd-unit' ;;
       esac
       ;;
   esac

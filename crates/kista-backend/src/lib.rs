@@ -68,6 +68,11 @@ pub trait StorageBackend: Send + Sync {
     fn is_empty(&self, key: &str) -> Result<bool, BackendError> {
         Ok(self.len(key)? == 0)
     }
+
+    /// Return the object's last-modified timestamp in Unix seconds, if supported.
+    fn mtime_unix_secs(&self, _key: &str) -> Result<Option<u64>, BackendError> {
+        Ok(None)
+    }
 }
 
 /// Strictly validate a relative slash-separated repository key (no leading `/`, no `..`, no `\0`,
@@ -280,6 +285,17 @@ impl StorageBackend for LocalBackend {
         let path = self.resolve(key)?;
         let meta = fs::metadata(&path).map_err(|e| map_io_err(key, e))?;
         Ok(meta.len())
+    }
+
+    fn mtime_unix_secs(&self, key: &str) -> Result<Option<u64>, BackendError> {
+        let path = self.resolve(key)?;
+        let meta = fs::metadata(&path).map_err(|e| map_io_err(key, e))?;
+        let secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        Ok(secs)
     }
 }
 

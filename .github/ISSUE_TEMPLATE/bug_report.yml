@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: kista Version & Enabled Features
-      placeholder: e.g. kista 1.0.1 (default / --features mount)
+      placeholder: e.g. kista 2.2.0 (default / --features mount)
     validations:
       required: true
   - type: textarea

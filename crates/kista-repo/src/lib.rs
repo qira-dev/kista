@@ -1577,10 +1577,11 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         Ok(())
     }
 
-    /// Two-phase safe `prune`: removes only completely unreferenced packfiles.
-    /// Fails closed when snapshots exist but `index/` is empty/missing or incomplete.
+    /// Two-phase safe `prune`: removes only completely unreferenced packfiles older than `grace_hours`.
+    /// Fails closed when snapshots exist but `index/` is empty/missing or incomplete,
+    /// when a pack timestamp is unavailable and `grace_hours > 0`, or on forward clock skew.
     /// Rewrites consolidated index and removes obsolete index files strictly BEFORE deleting packs.
-    pub fn prune(&self, _grace_hours: u64, dry_run: bool) -> Result<PruneReport, RepoError> {
+    pub fn prune(&self, grace_hours: u64, dry_run: bool) -> Result<PruneReport, RepoError> {
         let (snap_count, live_chunks) = self.live_chunk_ids()?;
         let pack_keys = self.backend.list("packs/")?;
         if snap_count == 0 && !pack_keys.is_empty() {
@@ -1617,10 +1618,31 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             }
         }
 
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let grace_secs = grace_hours.saturating_mul(3600);
+
         let mut unreferenced: BTreeSet<String> = BTreeSet::new();
         let mut reclaimed_bytes = 0u64;
         for pk in &pack_keys {
             if !live_packs.contains(pk) {
+                if grace_hours > 0 {
+                    match self.backend.mtime_unix_secs(pk)? {
+                        Some(mtime) => {
+                            // Clock-skew fail-safe: future mtime is treated as age 0 (spared).
+                            let age = now_secs.saturating_sub(mtime);
+                            if age < grace_secs {
+                                continue;
+                            }
+                        }
+                        None => {
+                            // Fail-safe: cannot prove object is older than grace window.
+                            continue;
+                        }
+                    }
+                }
                 let len = self.backend.len(pk).unwrap_or(0);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(len);
                 unreferenced.insert(pk.clone());
@@ -2235,14 +2257,20 @@ mod tests {
             .put_atomic(&orphan_key, b"orphan-pack-bytes")
             .expect("orphan");
 
-        // Dry run must NOT delete
-        let dry = repo.prune(48, true).expect("dry prune");
+        // With grace_hours = 48 and no object timestamp, fail-safe spares the orphan pack.
+        let spared = repo.prune(48, true).expect("grace prune");
+        assert_eq!(spared.unreferenced_packs, 0);
+        assert_eq!(spared.packs_deleted, 0);
+        assert!(backend.exists(&orphan_key).expect("exists"));
+
+        // Dry run with grace_hours = 0 reports unreferenced pack without deleting.
+        let dry = repo.prune(0, true).expect("dry prune");
         assert_eq!(dry.unreferenced_packs, 1);
         assert_eq!(dry.packs_deleted, 0);
         assert!(backend.exists(&orphan_key).expect("exists"));
 
-        // Real prune deletes only the unreferenced pack
-        let real = repo.prune(48, false).expect("real prune");
+        // Real prune with grace_hours = 0 deletes only the unreferenced pack.
+        let real = repo.prune(0, false).expect("real prune");
         assert_eq!(real.packs_deleted, 1);
         assert!(!backend.exists(&orphan_key).expect("gone"));
 
@@ -2482,6 +2510,42 @@ mod tests {
             .expect("restore");
         let meta = fs::metadata(dst.join("all_hole.bin")).expect("meta hole");
         assert_eq!(meta.len(), 65536);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prune_respects_grace_hours_on_local_backend() {
+        let tmp = std::env::temp_dir().join(format!("kista_grace_hours_{}", std::process::id()));
+        let repo_dir = tmp.join("repo");
+        let src = tmp.join("src");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("live.txt"), b"keep me").expect("write live");
+
+        let backend = kista_backend::LocalBackend::new(repo_dir);
+        backend.ensure_root().expect("ensure root");
+        let (repo, _) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let _snap = repo.backup_dir(&src).expect("backup");
+
+        // Write a fresh unreferenced pack object (mtime = now).
+        let orphan_key =
+            "packs/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        backend
+            .put_atomic(orphan_key, b"orphan-pack-bytes")
+            .expect("put orphan");
+
+        // With grace_hours = 24, the fresh orphan pack must be spared.
+        let spared = repo.prune(24, false).expect("prune 24h");
+        assert_eq!(spared.unreferenced_packs, 0);
+        assert_eq!(spared.packs_deleted, 0);
+        assert!(backend.exists(orphan_key).expect("exists spared"));
+
+        // With grace_hours = 0, the orphan pack must be deleted.
+        let pruned = repo.prune(0, false).expect("prune 0h");
+        assert_eq!(pruned.unreferenced_packs, 1);
+        assert_eq!(pruned.packs_deleted, 1);
+        assert!(!backend.exists(orphan_key).expect("exists pruned"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
