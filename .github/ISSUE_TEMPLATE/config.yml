@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerabilities (Private Disclosure)
+    url: https://github.com/qira-dev/kista/security/advisories/new
+    about: Do NOT open public issues for security vulnerabilities or leaked secrets.
