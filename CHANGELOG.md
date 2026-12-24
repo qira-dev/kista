@@ -2,6 +2,17 @@
 
 All notable changes to `kista` are documented in this file.
 
+## [3.3.0] - 2026-12-24
+
+### Added
+- **Official Container Image (`ghcr.io/qira-dev/kista`):** Minimal `Dockerfile` (`alpine:3.21` + `ca-certificates` + `openssh-client` + OCI labels), `.dockerignore`, and automated `publish-container` job in `.github/workflows/release.yml` pushing `v3.3.0`, `3.3.0`, and `latest`.
+- **Fuzzing Harnesses & CI Workflow:** Added isolated `fuzz/` workspace with 4 `cargo-fuzz` targets (`fuzz_validate_key`, `fuzz_fastcdc`, `fuzz_sparse_extents`, `fuzz_webdav_xml`) and `.github/workflows/fuzz.yml` (weekly + manual `nightly` run).
+- **Repository Presentation:** Reorganized `README.md` with Mermaid architecture/sequence diagrams, measured `M5` performance, 15-command CLI & exit code reference, `CHANGELOG.md`, issue/PR templates, and clean GitHub About/Topics.
+
+### Changed
+- **Standalone Branding:** Removed `zero-rsync` framing from `README.md`, `Cargo.toml`, CLI `--help`, `release.yml`, `PKGBUILD`, and GitHub repo description.
+- **Technical Accuracy:** Fixed Mermaid core engine crate attribute label (`#![forbid(unsafe_code)]` vs zero `unsafe` blocks across 8 crates), clarified `M5` unstripped `glibc` benchmark build vs stripped `musl` release assets, and documented feature-gated subcommand counts (`13`/`14`/`15`).
+
 ## [2.2.0] - 2026-12-24
 
 ### Added

@@ -7,7 +7,7 @@
 *FastCDC chunking, BLAKE3 content addressing, zstd compression, and XChaCha20-Poly1305 authenticated encryption with full Linux POSIX fidelity, crash-safe incremental snapshots, and pluggable storage backends (`local`, `S3`, `SFTP`, `WebDAV`)—single static Rust binary, no background daemon, no telemetry.*
 
 [![CI](https://github.com/qira-dev/kista/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/kista/actions/workflows/ci.yml)
-[![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v2.2.0)
+[![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v3.3.0)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust MSRV](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](Cargo.toml)
 [![Backends](https://img.shields.io/badge/Backends-Local_%7C_S3_%7C_SFTP_%7C_WebDAV-teal.svg)](#remote-backends--kistatoml)
@@ -128,36 +128,36 @@ Unstripped `glibc` `M5` dogfood build (`3.6 MB`, `--features backend-webdav,serv
 | **Full verify (`--sample 100`)** | Full repository | **1.44 s** | Read-only (`BLAKE3` + AEAD) | `~260 MiB` |
 | **Cold-DR restore** | Zero cache, passphrase only (`16` files) | **13.15 s** | Byte-for-byte clean + orphan `.tmp` resilient | `~260 MiB` |
 
-*Prebuilt `v2.2.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.41 MB` (`2.30 MiB`) `.tar.gz`, `2.03 MB` (`1.93 MiB`) `.deb`, `2.41 MB` (`2.30 MiB`) `.rpm`.*
+*Prebuilt `v3.3.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.41 MB` (`2.30 MiB`) `.tar.gz`, `2.03 MB` (`1.93 MiB`) `.deb`, `2.41 MB` (`2.30 MiB`) `.rpm`.*
 
 ---
 
 ## Install
 
-### Prebuilt Release Packages (`v2.2.0` — SHA-256 Verified)
+### Prebuilt Release Packages (`v3.3.0` — SHA-256 Verified)
 
-Download assets from [GitHub Releases](https://github.com/qira-dev/kista/releases/tag/v2.2.0) (built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on every `v*` tag):
+Download assets from [GitHub Releases](https://github.com/qira-dev/kista/releases/tag/v3.3.0) (built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on every `v*` tag):
 
 ```bash
 # Ubuntu / Debian (.deb)
-sudo apt install ./kista_2.2.0_amd64.deb
+sudo apt install ./kista_3.3.0_amd64.deb
 
 # Fedora / AlmaLinux / RHEL (.rpm)
-sudo dnf install ./kista-2.2.0-1.x86_64.rpm
+sudo dnf install ./kista-3.3.0-1.x86_64.rpm
 
 # Arch Linux (PKGBUILD)
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v2.2.0/PKGBUILD
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v3.3.0/PKGBUILD
 makepkg -si
 
 # Portable static archive (x86_64-unknown-linux-musl — any Linux distro)
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v2.2.0/kista-v2.2.0-x86_64-unknown-linux-musl.tar.gz
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v2.2.0/SHA256SUMS
-grep " kista-v2.2.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
-tar -xzf kista-v2.2.0-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 0755 kista-v2.2.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v3.3.0/kista-v3.3.0-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v3.3.0/SHA256SUMS
+grep " kista-v3.3.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
+tar -xzf kista-v3.3.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 kista-v3.3.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
 
 # Container image (GHCR — includes ca-certificates & openssh-client)
-docker run --rm ghcr.io/qira-dev/kista:v2.2.0 --version
+docker run --rm ghcr.io/qira-dev/kista:v3.3.0 --version
 ```
 
 Verified installer script (installs `kista` + shell completions into `~/.local` after checking `SHA256SUMS`):

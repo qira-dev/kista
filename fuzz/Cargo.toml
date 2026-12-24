@@ -1,0 +1,45 @@
+[package]
+name = "kista-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+# Isolated from the root workspace so stable CI/musl builds stay untouched.
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kista-backend = { path = "../crates/kista-backend", features = ["backend-webdav"] }
+kista-chunker = { path = "../crates/kista-chunker" }
+kista-meta = { path = "../crates/kista-meta" }
+
+[[bin]]
+name = "fuzz_validate_key"
+path = "fuzz_targets/fuzz_validate_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fastcdc"
+path = "fuzz_targets/fuzz_fastcdc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sparse_extents"
+path = "fuzz_targets/fuzz_sparse_extents.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_webdav_xml"
+path = "fuzz_targets/fuzz_webdav_xml.rs"
+test = false
+doc = false
+bench = false
