@@ -41,6 +41,7 @@ pub enum MountError {
 enum Node {
     Dir {
         ino: u64,
+        parent_ino: u64,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -73,6 +74,7 @@ where
             1,
             Node::Dir {
                 ino: 1,
+                parent_ino: 1,
                 mode: 0o555,
                 uid: 0,
                 gid: 0,
@@ -92,8 +94,10 @@ where
             for seg in &entry.segments[..entry.segments.len() - 1] {
                 parent_segs.push(seg.clone());
                 let child_ino = inodes.get_or_assign(parent_segs.clone());
+                let p_ino = parent_ino;
                 nodes.entry(child_ino).or_insert_with(|| Node::Dir {
                     ino: child_ino,
+                    parent_ino: p_ino,
                     mode: 0o555,
                     uid: 0,
                     gid: 0,
@@ -120,6 +124,7 @@ where
                     ino,
                     Node::Dir {
                         ino,
+                        parent_ino,
                         mode: entry.mode,
                         uid: entry.uid,
                         gid: entry.gid,
@@ -296,13 +301,18 @@ where
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
-        let Some(Node::Dir { children, .. }) = self.nodes.get(&ino) else {
+        let Some(Node::Dir {
+            children,
+            parent_ino,
+            ..
+        }) = self.nodes.get(&ino)
+        else {
             reply.error(ENOTDIR);
             return;
         };
         let mut entries: Vec<(u64, FileType, Vec<u8>)> = vec![
             (ino, FileType::Directory, b".".to_vec()),
-            (1, FileType::Directory, b"..".to_vec()),
+            (*parent_ino, FileType::Directory, b"..".to_vec()),
         ];
         for (name, &child_ino) in children {
             let kind = self

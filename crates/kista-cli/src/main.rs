@@ -114,6 +114,9 @@ enum Commands {
         /// Tolerate unprivileged/non-POSIX metadata loss (e.g. chown/xattr EPERM).
         #[arg(long, default_value_t = true)]
         allow_lossy_metadata: bool,
+        /// Strict mode: fail on any metadata restoration error (overrides --allow-lossy-metadata).
+        #[arg(long)]
+        strict_metadata: bool,
     },
     /// Verify repository integrity (BLAKE3 pack-id + chunk AEAD + hash).
     Verify {
@@ -555,7 +558,9 @@ fn main() -> ExitCode {
             snapshot,
             target,
             allow_lossy_metadata,
+            strict_metadata,
         } => {
+            let allow_lossy_metadata = allow_lossy_metadata && !strict_metadata;
             let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -602,6 +607,10 @@ fn main() -> ExitCode {
             }
         }
         Commands::Verify { repo, sample } => {
+            if !(1..=100).contains(&sample) {
+                eprintln!("error: --sample must be between 1 and 100");
+                return ExitCode::from(EXIT_USAGE);
+            }
             let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -727,6 +736,10 @@ fn main() -> ExitCode {
             dead_threshold,
             apply,
         } => {
+            if !(1..=100).contains(&dead_threshold) {
+                eprintln!("error: --dead-threshold must be between 1 and 100");
+                return ExitCode::from(EXIT_USAGE);
+            }
             let pass = match read_passphrase(cli.password_file.as_deref()) {
                 Ok(p) => p,
                 Err(msg) => {

@@ -762,7 +762,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         source: &Path,
         opts: &BackupOptions,
     ) -> Result<BackupSummary, RepoError> {
-        let existing_index = self.load_index_map()?;
+        let mut existing_index = self.load_index_map()?;
         let chunk_cfg = ChunkConfig {
             min_size: self.config.chunk_min,
             avg_size: self.config.chunk_avg,
@@ -775,6 +775,10 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let root_dev = root_meta.dev;
 
         let mut pending_chunks: BTreeMap<[u8; 32], (Vec<u8>, u32, u8)> = BTreeMap::new();
+        let mut pending_bytes: u64 = 0;
+        let mut flushed_pack_bytes: u64 = 0;
+        let mut flushed_chunk_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let pack_target_bytes = (self.config.pack_target_bytes as u64).max(16 * 1024 * 1024);
         let mut seen_inodes: BTreeMap<(u64, u64), Vec<Vec<u8>>> = BTreeMap::new();
         let mut files = Vec::new();
         let mut logical_bytes: u64 = 0;
@@ -991,6 +995,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                             chunk_ids.push(c.id);
                             if existing_index.contains_key(&c.id)
                                 || pending_chunks.contains_key(&c.id)
+                                || flushed_chunk_ids.contains(&c.id)
                             {
                                 reused_chunks += 1;
                             } else {
@@ -1005,8 +1010,20 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                     &c.id,
                                     &payload,
                                 )?;
+                                pending_bytes = pending_bytes.saturating_add(env.len() as u64);
                                 pending_chunks.insert(c.id, (env, c.data.len() as u32, flags));
                                 new_chunks += 1;
+                                // Incremental pack flush to keep peak RAM bounded by pack_target_bytes.
+                                if pending_bytes >= pack_target_bytes {
+                                    let to_flush = std::mem::take(&mut pending_chunks);
+                                    for cid in to_flush.keys() {
+                                        flushed_chunk_ids.insert(*cid);
+                                    }
+                                    let (_, w) = self.write_pack_and_index(to_flush)?;
+                                    flushed_pack_bytes = flushed_pack_bytes.saturating_add(w);
+                                    pending_bytes = 0;
+                                    existing_index = self.load_index_map()?;
+                                }
                             }
                         }
                         data.zeroize();
@@ -1035,12 +1052,12 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             }
         }
 
-        // 1. Flush immutable packfile + 2. commit authenticated index
+        // 1. Flush remaining immutable packfile + 2. commit authenticated index
         let written_pack_bytes = if !pending_chunks.is_empty() {
             let (_, written) = self.write_pack_and_index(pending_chunks)?;
-            written
+            flushed_pack_bytes.saturating_add(written)
         } else {
-            0
+            flushed_pack_bytes
         };
 
         // 3. Commit snapshot manifest LAST
