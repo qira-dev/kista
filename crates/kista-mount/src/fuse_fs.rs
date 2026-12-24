@@ -181,10 +181,13 @@ where
                     2 => FileType::Symlink,
                     3 => FileType::NamedPipe,
                     4 => FileType::Socket,
-                    5 => FileType::CharDevice,
-                    6 => FileType::BlockDevice,
+                    5 => FileType::BlockDevice,
+                    6 => FileType::CharDevice,
                     _ => FileType::RegularFile,
                 };
+                let rdev = ((entry.rdev_major & 0xfff) << 8)
+                    | (entry.rdev_minor & 0xff)
+                    | ((entry.rdev_minor & 0xfff00) << 12);
                 Some(FileAttr {
                     ino,
                     size: entry.size,
@@ -198,7 +201,7 @@ where
                     nlink: 1,
                     uid: entry.uid,
                     gid: entry.gid,
-                    rdev: entry.rdev_major,
+                    rdev,
                     blksize: 4096,
                     flags: 0,
                 })
@@ -340,8 +343,8 @@ where
             reply.error(EIO);
             return;
         }
-        let (file_size, chunks) = match self.nodes.get(&ino) {
-            Some(Node::File { entry }) => (entry.size, entry.chunks.clone()),
+        let entry = match self.nodes.get(&ino) {
+            Some(Node::File { entry }) => entry.clone(),
             Some(Node::Dir { .. }) => {
                 reply.error(EISDIR);
                 return;
@@ -351,15 +354,32 @@ where
                 return;
             }
         };
+        // Resolve hardlink target if present so reads return target bytes rather than empty.
+        let resolved_entry = if let Some(hl_segs) = &entry.hardlink_target {
+            self.nodes
+                .values()
+                .find_map(|n| match n {
+                    Node::File { entry: e } if &e.segments == hl_segs => Some(e.clone()),
+                    _ => None,
+                })
+                .unwrap_or(entry)
+        } else {
+            entry
+        };
+        let file_size = resolved_entry.size;
+        let chunks = resolved_entry.chunks;
+        let sparse_extents = resolved_entry.sparse_extents;
         let start = offset as u64;
         if start >= file_size || size == 0 {
             reply.data(&[]);
             return;
         }
         let end = start.saturating_add(size as u64).min(file_size);
-        let mut out = Vec::with_capacity((end - start) as usize);
-        let mut cursor = 0u64;
+        let read_len = (end - start) as usize;
+        let mut out = vec![0u8; read_len];
 
+        // Load dense data payload spanned by chunks.
+        let mut payload = Vec::new();
         for cid in &chunks {
             let plain = match self.read_chunk_cached(cid) {
                 Ok(b) => b,
@@ -368,15 +388,33 @@ where
                     return;
                 }
             };
-            let chunk_end = cursor + plain.len() as u64;
-            if chunk_end > start && cursor < end {
-                let slice_start = start.saturating_sub(cursor) as usize;
-                let slice_end = (end.min(chunk_end) - cursor) as usize;
-                out.extend_from_slice(&plain[slice_start..slice_end]);
+            payload.extend_from_slice(&plain);
+        }
+
+        if !sparse_extents.is_empty() {
+            // Map sparse extents into requested window, leaving holes zero-filled.
+            let mut cursor = 0usize;
+            for (ext_off, ext_len) in sparse_extents {
+                let ext_end = ext_off.saturating_add(ext_len);
+                let ov_start = start.max(ext_off);
+                let ov_end = end.min(ext_end);
+                if ov_end > ov_start {
+                    let p_start = cursor.saturating_add((ov_start - ext_off) as usize);
+                    let copy_len = (ov_end - ov_start) as usize;
+                    let out_start = (ov_start - start) as usize;
+                    if p_start + copy_len <= payload.len() && out_start + copy_len <= out.len() {
+                        out[out_start..out_start + copy_len]
+                            .copy_from_slice(&payload[p_start..p_start + copy_len]);
+                    }
+                }
+                cursor = cursor.saturating_add(ext_len as usize);
             }
-            cursor = chunk_end;
-            if cursor >= end {
-                break;
+        } else {
+            let s = start as usize;
+            let copy_end = (end as usize).min(payload.len());
+            if s < copy_end {
+                let n = copy_end - s;
+                out[..n].copy_from_slice(&payload[s..copy_end]);
             }
         }
         reply.data(&out);

@@ -100,11 +100,19 @@ pub fn compress_if_smaller(input: &[u8], level: i32) -> Result<(Vec<u8>, bool), 
     }
 }
 
+pub const HARD_MAX_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024; // 64 MiB hard ceiling
+
 /// Decompress a Zstd payload with a strict output cap matching `expected_plain_len`
-/// to prevent zip/zstd decompression bombs.
+/// (and bounded by `HARD_MAX_DECOMPRESS_BYTES`) to prevent zip/zstd decompression bombs.
 pub fn decompress_exact(input: &[u8], expected_plain_len: usize) -> Result<Vec<u8>, ChunkerError> {
-    let decoder =
+    if expected_plain_len > HARD_MAX_DECOMPRESS_BYTES {
+        return Err(ChunkerError::DecompressBomb {
+            max: HARD_MAX_DECOMPRESS_BYTES,
+        });
+    }
+    let mut decoder =
         zstd::Decoder::new(input).map_err(|e| ChunkerError::DecompressFailed(e.to_string()))?;
+    let _ = decoder.window_log_max(27);
     let mut limited = decoder.take((expected_plain_len as u64).saturating_add(1));
     let mut out = Vec::with_capacity(expected_plain_len.min(16 * 1024 * 1024));
     limited

@@ -12,6 +12,7 @@ use crate::{cbor_decode, cbor_encode, RepoError, SnapshotManifest};
 
 pub const DEFAULT_LOCK_TTL_SECS: u64 = 1800; // 30 minutes
 pub const DEFAULT_NTP_DRIFT_WARN_SECS: i64 = 300; // 5 minutes
+pub const MAX_REMOTE_LOCK_BYTES: usize = 64 * 1024; // 64 KiB cap
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteLock {
@@ -52,12 +53,15 @@ pub fn acquire_remote_lock<B: StorageBackend>(
 ) -> Result<RemoteLock, RepoError> {
     let now = now_ns();
     for key in backend.list("locks/")? {
-        let Ok(raw) = backend.get(&key) else {
-            continue;
-        };
-        let Ok(existing): Result<RemoteLock, _> = cbor_decode(&raw) else {
-            continue;
-        };
+        let raw = backend.get(&key)?;
+        if raw.len() > MAX_REMOTE_LOCK_BYTES {
+            return Err(RepoError::UnsafeReclaim(format!(
+                "remote lock '{key}' exceeds {MAX_REMOTE_LOCK_BYTES} byte cap; failing closed"
+            )));
+        }
+        let existing: RemoteLock = cbor_decode(&raw).map_err(|e| {
+            RepoError::UnsafeReclaim(format!("corrupt remote lock '{key}'; failing closed: {e}"))
+        })?;
         if !existing.is_expired(now) && (exclusive || existing.exclusive) {
             return Err(RepoError::UnsafeReclaim(format!(
                 "remote lock busy: held by host='{}' pid={} (exclusive={})",
@@ -82,7 +86,7 @@ pub fn acquire_remote_lock<B: StorageBackend>(
 }
 
 /// Refresh a remote lock heartbeat. Returns `Err(RepoError::UnsafeReclaim("abort_before_commit..."))`
-/// if the lease disappeared or could not be refreshed — callers MUST abort before committing snapshots.
+/// if the lease disappeared, already expired, or could not be refreshed — callers MUST abort before committing snapshots.
 pub fn refresh_remote_lock<B: StorageBackend>(
     backend: &B,
     lock: &mut RemoteLock,
@@ -94,21 +98,42 @@ pub fn refresh_remote_lock<B: StorageBackend>(
             lock.lock_id
         )));
     }
-    lock.heartbeat_at_ns = now_ns();
+    let now = now_ns();
+    if lock.is_expired(now) {
+        return Err(RepoError::UnsafeReclaim(format!(
+            "abort_before_commit: remote lock '{}' already expired; refusing to resurrect lease",
+            lock.lock_id
+        )));
+    }
+    lock.heartbeat_at_ns = now;
     backend
         .put_atomic(&key, &cbor_encode(lock)?)
         .map_err(|e| RepoError::UnsafeReclaim(format!("abort_before_commit: refresh failed: {e}")))
 }
 
-/// Release a previously acquired remote lock lease (best-effort delete).
+/// Release a previously acquired remote lock lease only if ownership matches.
 pub fn release_remote_lock<B: StorageBackend>(
     backend: &B,
     lock: &RemoteLock,
 ) -> Result<(), RepoError> {
     let key = lock_key(&lock.lock_id);
-    if backend.exists(&key)? {
-        backend.delete(&key)?;
+    if !backend.exists(&key)? {
+        return Ok(());
     }
+    let raw = backend.get(&key)?;
+    if raw.len() <= MAX_REMOTE_LOCK_BYTES {
+        let existing: RemoteLock = cbor_decode(&raw)?;
+        if existing.lock_id != lock.lock_id
+            || existing.host != lock.host
+            || existing.pid != lock.pid
+        {
+            return Err(RepoError::UnsafeReclaim(format!(
+                "refusing to release lock '{}': owned by host='{}' pid={}",
+                lock.lock_id, existing.host, existing.pid
+            )));
+        }
+    }
+    backend.delete(&key)?;
     Ok(())
 }
 

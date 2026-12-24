@@ -284,17 +284,43 @@ pub struct SigV4Request<'a> {
     pub region: &'a str,
     pub access_key: &'a str,
     pub secret_key: &'a str,
+    pub session_token: Option<&'a str>,
     pub date_stamp: &'a str,
     pub amz_date: &'a str,
     pub payload_hash_hex: &'a str,
 }
 
+/// RFC 3986 percent-encoding for S3 query parameters (preserves A-Z a-z 0-9 - _ . ~).
+pub fn rfc3986_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub fn sigv4_authorization(req: &SigV4Request<'_>) -> String {
-    let canonical_headers = format!(
-        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-        req.host, req.payload_hash_hex, req.amz_date
-    );
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let (canonical_headers, signed_headers) = if let Some(tok) = req.session_token {
+        (
+            format!(
+                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\nx-amz-security-token:{}\n",
+                req.host, req.payload_hash_hex, req.amz_date, tok
+            ),
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+        )
+    } else {
+        (
+            format!(
+                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+                req.host, req.payload_hash_hex, req.amz_date
+            ),
+            "host;x-amz-content-sha256;x-amz-date",
+        )
+    };
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         req.method,
@@ -416,6 +442,7 @@ impl S3Backend {
                 region: &self.config.region,
                 access_key: &self.config.access_key,
                 secret_key: &self.config.secret_key,
+                session_token: self.config.session_token.as_deref(),
                 date_stamp: &date_stamp,
                 amz_date: &amz_date,
                 payload_hash_hex: &payload_hash,
@@ -447,10 +474,12 @@ impl S3Backend {
                     Err(BackendError::PermissionDenied(full_key.to_string()))
                 }
                 Err(ureq::Error::Status(429, resp)) => {
-                    let _ = parse_retry_after_ms(
+                    if let Some(delay_ms) = parse_retry_after_ms(
                         resp.header("Retry-After"),
                         self.config.retry.max_delay_ms,
-                    );
+                    ) {
+                        std::thread::sleep(Duration::from_millis(delay_ms.min(60_000)));
+                    }
                     Err(BackendError::RateLimited(full_key.to_string()))
                 }
                 Err(ureq::Error::Status(code, _)) if code >= 500 => {
@@ -523,10 +552,16 @@ impl StorageBackend for S3Backend {
 
         let mut all_keys = Vec::new();
         let mut token: Option<String> = None;
-        loop {
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        const MAX_LIST_PAGES: usize = 100_000;
+        let enc_prefix = rfc3986_encode(&full_prefix);
+        for page in 0..MAX_LIST_PAGES {
             let query = match &token {
-                Some(t) => format!("continuation-token={t}&list-type=2&prefix={full_prefix}"),
-                None => format!("list-type=2&prefix={full_prefix}"),
+                Some(t) => format!(
+                    "continuation-token={}&list-type=2&prefix={enc_prefix}",
+                    rfc3986_encode(t)
+                ),
+                None => format!("list-type=2&prefix={enc_prefix}"),
             };
             let resp = self.signed_request("GET", "", &query, &[], None)?;
             let mut body = String::new();
@@ -542,8 +577,20 @@ impl StorageBackend for S3Backend {
                 }
             }
             match next {
-                Some(t) => token = Some(t),
+                Some(t) => {
+                    if !seen_tokens.insert(t.clone()) {
+                        return Err(BackendError::IntegrityMismatch(
+                            "S3 ListObjectsV2 repeated continuation-token".to_string(),
+                        ));
+                    }
+                    token = Some(t);
+                }
                 None => break,
+            }
+            if page + 1 == MAX_LIST_PAGES {
+                return Err(BackendError::IntegrityMismatch(
+                    "S3 ListObjectsV2 exceeded max page guard".to_string(),
+                ));
             }
         }
         all_keys.sort();
@@ -639,11 +686,27 @@ mod tests {
             region: "auto",
             access_key: "AKIA",
             secret_key: "SECRET",
+            session_token: None,
             date_stamp: "20261223",
             amz_date: "20261223T000000Z",
             payload_hash_hex: &payload_hash,
         });
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIA/20261223/auto/s3/aws4_request"));
+
+        let auth_sts = sigv4_authorization(&SigV4Request {
+            method: "GET",
+            canonical_uri: "/bucket/key",
+            canonical_query: "",
+            host: "127.0.0.1:9000",
+            region: "auto",
+            access_key: "AKIA",
+            secret_key: "SECRET",
+            session_token: Some("STS-SESSION-TOKEN"),
+            date_stamp: "20261223",
+            amz_date: "20261223T000000Z",
+            payload_hash_hex: &payload_hash,
+        });
+        assert!(auth_sts.contains("x-amz-security-token"));
 
         let cfg = S3Config {
             secret_key: "super-secret-value".to_string(),

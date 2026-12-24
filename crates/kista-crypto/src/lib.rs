@@ -28,6 +28,7 @@ pub const FLAG_METADATA: u8 = 0b0000_0010;
 /// Conservative safety caps when parsing Argon2id parameters from a key slot.
 pub const MAX_ARGON2_MEMORY_KIB: u32 = 4 * 1024 * 1024; // 4 GiB
 pub const MAX_ARGON2_ITERATIONS: u32 = 100;
+pub const MAX_ARGON2_PARALLELISM: u32 = 16;
 pub const DEFAULT_ARGON2_MEMORY_KIB: u32 = 256 * 1024; // 256 MiB
 pub const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
@@ -154,10 +155,11 @@ impl KdfParams {
                 self.iterations, MAX_ARGON2_ITERATIONS
             )));
         }
-        if self.parallelism == 0 {
-            return Err(CryptoError::InvalidKdfParams(
-                "parallelism must be >= 1".to_string(),
-            ));
+        if self.parallelism == 0 || self.parallelism > MAX_ARGON2_PARALLELISM {
+            return Err(CryptoError::InvalidKdfParams(format!(
+                "parallelism {} out of bounds (1..={})",
+                self.parallelism, MAX_ARGON2_PARALLELISM
+            )));
         }
         Ok(())
     }

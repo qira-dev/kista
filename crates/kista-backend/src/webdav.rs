@@ -16,7 +16,8 @@ use crate::s3::{should_strip_auth_on_redirect, validate_endpoint_scheme};
 use crate::{validate_key, BackendError, StorageBackend};
 
 const MAX_XML_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
-const MAX_PROPFIND_DEPTH: usize = 64;
+const MAX_PROPFIND_DEPTH: usize = 8;
+const MAX_PROPFIND_DIRS: usize = 4096; // covers all 256 packs/xx/ shards cleanly
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -346,7 +347,7 @@ impl WebDavBackend {
             let href_path = extract_path_prefix(&href);
             if let Some(rel) = href_path.strip_prefix(&prefix) {
                 let rel_clean = rel.trim_matches('/');
-                if !rel_clean.is_empty() {
+                if !rel_clean.is_empty() && validate_key(rel_clean).is_ok() {
                     normalized.push((rel_clean.to_string(), is_col));
                 }
             }
@@ -378,10 +379,15 @@ impl StorageBackend for WebDavBackend {
                 .send_bytes(data)
                 .map_err(|e| Self::send_error(e, &tmp_key))?;
 
+            let is_immutable = key == "config"
+                || key.starts_with("packs/")
+                || key.starts_with("index/")
+                || key.starts_with("snapshots/")
+                || key.starts_with("keys/");
             let move_req = self
                 .apply_auth(self.agent.request("MOVE", &tmp_url))
                 .set("Destination", &dest_url)
-                .set("Overwrite", "T");
+                .set("Overwrite", if is_immutable { "F" } else { "T" });
             match move_req.call() {
                 Ok(_) => Ok(()),
                 Err(e) => {
@@ -412,7 +418,9 @@ impl StorageBackend for WebDavBackend {
             return Ok(Vec::new());
         }
         let url = self.url_for(key)?;
-        let end = offset.saturating_add(len as u64 - 1);
+        let end = offset
+            .checked_add(len as u64 - 1)
+            .ok_or_else(|| BackendError::IntegrityMismatch("WebDAV range overflow".into()))?;
         let range_hdr = format!("bytes={offset}-{end}");
         self.cfg.retry.run(|_| {
             let resp = self
@@ -420,8 +428,13 @@ impl StorageBackend for WebDavBackend {
                 .set("Range", &range_hdr)
                 .call()
                 .map_err(|e| Self::send_error(e, key))?;
+            let max_read = offset
+                .checked_add(len as u64)
+                .and_then(|v| v.checked_add(1))
+                .unwrap_or(u64::MAX);
             let mut buf = Vec::new();
             resp.into_reader()
+                .take(max_read)
                 .read_to_end(&mut buf)
                 .map_err(|e| BackendError::TransientNetwork(format!("{key}: {e}")))?;
             if buf.len() == len {
@@ -442,12 +455,15 @@ impl StorageBackend for WebDavBackend {
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         let clean_prefix = prefix.trim_start_matches('/').to_string();
         let start_dir = clean_prefix.trim_end_matches('/').to_string();
-        let mut queue = vec![start_dir];
+        let mut queue = vec![(start_dir, 0usize)];
         let mut visited = BTreeSet::new();
         let mut files = BTreeSet::new();
 
-        while let Some(dir) = queue.pop() {
-            if visited.len() >= MAX_PROPFIND_DEPTH || !visited.insert(dir.clone()) {
+        while let Some((dir, depth)) = queue.pop() {
+            if depth > MAX_PROPFIND_DEPTH
+                || visited.len() >= MAX_PROPFIND_DIRS
+                || !visited.insert(dir.clone())
+            {
                 continue;
             }
             let entries = self.cfg.retry.run(|_| self.propfind_one(&dir))?;
@@ -457,7 +473,7 @@ impl StorageBackend for WebDavBackend {
                 }
                 if is_col {
                     if rel.starts_with(clean_prefix.trim_end_matches('/')) {
-                        queue.push(rel);
+                        queue.push((rel, depth + 1));
                     }
                 } else if rel.starts_with(&clean_prefix) && !rel.ends_with(".tmp") {
                     files.insert(rel);

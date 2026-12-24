@@ -243,7 +243,8 @@ pub fn detect_sparse_extents(file: &File, file_size: u64) -> Vec<SparseExtent> {
             Ok(off) => off.min(file_size),
             Err(rustix::io::Errno::NXIO) => break, // rest of file is a hole
             Err(_) => {
-                // Filesystem doesn't support SEEK_DATA/SEEK_HOLE — treat as dense
+                // Filesystem doesn't support SEEK_DATA/SEEK_HOLE — rewind to 0 and treat as dense.
+                let _ = seek(file, SeekFrom::Start(0));
                 return vec![SparseExtent {
                     offset: 0,
                     len: file_size,
@@ -257,12 +258,14 @@ pub fn detect_sparse_extents(file: &File, file_size: u64) -> Vec<SparseExtent> {
             Ok(off) => off.min(file_size),
             Err(_) => file_size,
         };
-        if data_end > data_start {
-            extents.push(SparseExtent {
-                offset: data_start,
-                len: data_end - data_start,
-            });
+        if data_end <= data_start {
+            // Guard against misbehaving filesystems returning non-advancing SEEK_HOLE.
+            break;
         }
+        extents.push(SparseExtent {
+            offset: data_start,
+            len: data_end - data_start,
+        });
         pos = data_end;
     }
     let _ = seek(file, SeekFrom::Start(0));

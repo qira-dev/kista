@@ -512,19 +512,70 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         }
 
         for kf in backend.list("keys/")? {
-            let bytes = backend.get(&kf)?;
-            let slot: KeySlotFile = cbor_decode(&bytes)?;
+            let Ok(bytes) = backend.get(&kf) else {
+                continue;
+            };
+            let Ok(slot): Result<KeySlotFile, _> = cbor_decode(&bytes) else {
+                continue;
+            };
             if slot.slot_kind == 1 {
                 let params = KdfParams {
                     memory_kib: slot.kdf_memory_kib,
                     iterations: slot.kdf_iterations,
                     parallelism: slot.kdf_parallelism,
                 };
-                let kek = derive_kek(passphrase, &slot.salt, params)?;
+                let Ok(kek) = derive_kek(passphrase, &slot.salt, params) else {
+                    continue;
+                };
                 let unwrap_res =
                     unwrap_master_key(&kek, &config.repo_id, &slot.slot_id, &slot.wrapped_master);
                 drop(kek);
                 if let Ok(master_key) = unwrap_res {
+                    return Ok(Self {
+                        backend,
+                        config,
+                        master_key,
+                    });
+                }
+            }
+        }
+        Err(RepoError::AuthFailed)
+    }
+
+    /// Open a repository using the 64-character hex recovery key printed by `init` (`slot_kind == 2`).
+    pub fn open_with_recovery_key(
+        backend: &'a B,
+        recovery_key_hex: &str,
+    ) -> Result<Self, RepoError> {
+        let trimmed = recovery_key_hex.trim();
+        if trimmed.len() != 64 {
+            return Err(RepoError::AuthFailed);
+        }
+        let mut raw_key = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(trimmed, raw_key.as_mut()).map_err(|_| RepoError::AuthFailed)?;
+
+        let cfg_bytes = backend
+            .get("config")
+            .map_err(|_| RepoError::NotInitialized)?;
+        let config: RepoConfig = cbor_decode(&cfg_bytes)?;
+        if config.format_version != 1 {
+            return Err(RepoError::Crypto(CryptoError::UnsupportedVersion(
+                config.format_version as u8,
+            )));
+        }
+
+        let kek = SecretKey::from_bytes(*raw_key);
+        for kf in backend.list("keys/")? {
+            let Ok(bytes) = backend.get(&kf) else {
+                continue;
+            };
+            let Ok(slot): Result<KeySlotFile, _> = cbor_decode(&bytes) else {
+                continue;
+            };
+            if slot.slot_kind == 2 {
+                if let Ok(master_key) =
+                    unwrap_master_key(&kek, &config.repo_id, &slot.slot_id, &slot.wrapped_master)
+                {
                     return Ok(Self {
                         backend,
                         config,
@@ -908,17 +959,22 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         let sparse_extents: Vec<(u64, u64)>;
                         if is_sparse {
                             sparse_extents = extents.iter().map(|e| (e.offset, e.len)).collect();
+                            let mut sparse_err = false;
                             for ext in &extents {
                                 if f.seek(SeekFrom::Start(ext.offset)).is_err() {
-                                    warnings_count += 1;
+                                    sparse_err = true;
                                     break;
                                 }
                                 let mut buf = vec![0u8; ext.len as usize];
                                 if f.read_exact(&mut buf).is_err() {
-                                    warnings_count += 1;
+                                    sparse_err = true;
                                     break;
                                 }
                                 data.extend_from_slice(&buf);
+                            }
+                            if sparse_err {
+                                warnings_count += 1;
+                                continue;
                             }
                         } else {
                             sparse_extents = Vec::new();
@@ -1284,6 +1340,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                 out.write_all(&file_bytes[cursor..end])?;
                                 cursor = end;
                             }
+                        } else if f.chunks.is_empty() && f.size > 0 {
+                            // All-hole sparse file: restore exact logical size without writing zero blocks.
+                            out.set_len(f.size)?;
                         } else {
                             out.write_all(&file_bytes)?;
                         }
@@ -2372,6 +2431,40 @@ mod tests {
         let res = repo.restore_with_options(&snap_hex[0..8], &dst, true);
         assert!(res.is_err(), "restore must reject symlink traversal");
         assert!(!outside.join("escaped.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch2_recovery_key_roundtrip_and_all_hole_sparse_restore() {
+        let tmp = std::env::temp_dir().join(format!("kista_b2_rec_sparse_{}", std::process::id()));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src).expect("mkdir src");
+
+        // Create an all-hole 64 KiB sparse file
+        let hole_file = fs::File::create(src.join("all_hole.bin")).expect("create hole");
+        hole_file.set_len(65536).expect("set_len");
+        drop(hole_file);
+
+        let backend = MemoryBackend::new();
+        let (repo, recovery_hex) = Repository::init(&backend, b"pass", fast_kdf()).expect("init");
+        let snap = repo.backup_dir(&src).expect("backup");
+        drop(repo);
+
+        // Wrong recovery key must fail
+        assert!(Repository::open_with_recovery_key(&backend, &"0".repeat(64)).is_err());
+        assert!(Repository::open_with_recovery_key(&backend, "bad").is_err());
+
+        // Valid recovery key must open repo and restore exact logical size of all-hole sparse file
+        let reopened =
+            Repository::open_with_recovery_key(&backend, &recovery_hex).expect("open recovery");
+        reopened
+            .restore(&snap.snapshot_id[0..8], &dst)
+            .expect("restore");
+        let meta = fs::metadata(dst.join("all_hole.bin")).expect("meta hole");
+        assert_eq!(meta.len(), 65536);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -212,6 +212,15 @@ impl StorageBackend for LocalBackend {
     fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>, BackendError> {
         let path = self.resolve(key)?;
         let mut f = File::open(&path).map_err(|e| map_io_err(key, e))?;
+        let file_len = f.metadata().map_err(|e| map_io_err(key, e))?.len();
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| BackendError::IntegrityMismatch("get_range offset overflow".into()))?;
+        if end > file_len {
+            return Err(BackendError::IntegrityMismatch(format!(
+                "get_range out of bounds for {key}: {offset}+{len} > {file_len}"
+            )));
+        }
         f.seek(SeekFrom::Start(offset))
             .map_err(|e| map_io_err(key, e))?;
         let mut buf = vec![0u8; len];
