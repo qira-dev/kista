@@ -19,3 +19,4 @@ kista.toml
 *~
 *.swp
 *.tmp
+.video_agent/

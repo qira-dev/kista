@@ -24,4 +24,9 @@ What `kista` does **not** protect against:
 
 ## Supported Versions
 
-During pre-`1.0` development, only the latest commit on `main` receives security fixes.
+Security fixes are released on the latest `1.x` minor line and `main`:
+
+| Version | Supported |
+|---|---|
+| `1.0.x` (latest) / `main` | Yes |
+| `< 1.0` | No |

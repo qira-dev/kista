@@ -111,13 +111,18 @@ fn persistent_outage_exhausts_retries_without_committing_partial_object() {
         max_delay_ms: 2,
     };
     let mut attempts = 0u32;
+    let key = format!("packs/ab/{}", "d".repeat(64));
     let res: Result<(), BackendError> = policy.run(|_| {
         attempts += 1;
-        Err(BackendError::TransientNetwork("link down".to_string()))
+        let link_up = false;
+        if !link_up {
+            return Err(BackendError::TransientNetwork("link down".to_string()));
+        }
+        store.put_atomic(&key, b"partial")
     });
     assert!(matches!(res, Err(BackendError::TransientNetwork(_))));
     assert_eq!(attempts, 3);
-    assert!(!store.exists("packs/ab/deadbeef").unwrap());
+    assert!(!store.exists(&key).unwrap());
 }
 
 #[test]

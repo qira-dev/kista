@@ -42,7 +42,7 @@
 - [x] Verify independent feature builds (`--no-default-features`, solo flags, `--all-features`) — CI run `51416705330` 13/13 green
 
 ## Phase 5: Dogfood, Cold DR & Release (`M5`–`M6`)
-- [x] Dogfood on real `ext4` + fault-injection retry stress suite inside `4 GiB` RAM ceiling (`systemd-run --user -p MemoryMax=4G`; `528 MiB` logical → `256 MiB` packed, peak RSS `~525 MiB` full / `~260 MiB` incremental & verify, `15.6 KiB` delta on incremental pass; USB `/run/media/km-abdullah/Backup` was non-writable without `sudo`, live Docker MinIO/SSH container tests remain optional follow-up)
+- [x] Dogfood on real `ext4` + fault-injection retry stress suite inside `4 GiB` RAM ceiling (`systemd-run --user -p MemoryMax=4G`; `528 MiB` logical → `256 MiB` packed, peak RSS `~525 MiB` full / `~260 MiB` incremental & verify, `15.6 KiB` delta on incremental pass; USB mount point was non-writable without `sudo`, live Docker MinIO/SSH container tests remain optional follow-up)
 - [x] Cold-DR restore test on zero-cache directory with only passphrase (`16` files restored in `13.15s`, peak RSS `~260 MiB`, byte-for-byte diffs + symlink/hardlink clean, orphan `.tmp` ignored, 1-bit packfile flip caught non-zero)
 - [ ] Remaining `cargo-fuzz` targets (path validator, FastCDC, sparse extents, WebDAV XML — deferred post-`M6` hardening; `cargo-fuzz` not installed on local host)
 - [x] Docs, completions (`completions/kista.{bash,zsh,fish}`), `kista.toml.example`, `SECURITY.md`, rsync migration guide (`docs/MIGRATION_RSYNC.md`), Live USB DR guide (`docs/DISASTER_RECOVERY.md`), `MIT OR Apache-2.0`
