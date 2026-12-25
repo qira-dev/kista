@@ -86,6 +86,10 @@ pub trait SftpTransport: Send + Sync {
     fn list_recursive(&self, prefix: &str) -> Result<Vec<String>, BackendError>;
     fn exists(&self, remote_path: &str) -> Result<bool, BackendError>;
     fn remove(&self, remote_path: &str) -> Result<(), BackendError>;
+    /// Last-modified time in Unix seconds, when the server can tell.
+    fn stat_mtime(&self, _remote_path: &str) -> Result<Option<u64>, BackendError> {
+        Ok(None)
+    }
     fn stat_len(&self, remote_path: &str) -> Result<u64, BackendError>;
 }
 
@@ -360,6 +364,26 @@ impl SftpTransport for SystemSshTransport {
         }
     }
 
+    fn stat_mtime(&self, remote_path: &str) -> Result<Option<u64>, BackendError> {
+        let qpath = shell_quote(remote_path);
+        let out = self
+            .base_cmd(&format!("stat -c %Y -- {qpath}"))
+            .output()
+            .map_err(|e| BackendError::TransientNetwork(format!("ssh stat failed: {e}")))?;
+        if out.status.code() == Some(255) {
+            return Err(check_ssh_transport_err(
+                out.status,
+                &out.stderr,
+                remote_path,
+            ));
+        }
+        Ok(out
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
+            .flatten())
+    }
+
     fn stat_len(&self, remote_path: &str) -> Result<u64, BackendError> {
         let qpath = shell_quote(remote_path);
         let out = self
@@ -469,6 +493,11 @@ impl<T: SftpTransport> StorageBackend for SftpBackend<T> {
     fn delete(&self, key: &str) -> Result<(), BackendError> {
         let full = self.full_path(key)?;
         self.transport.remove(&full)
+    }
+
+    fn mtime_unix_secs(&self, key: &str) -> Result<Option<u64>, BackendError> {
+        let full = self.full_path(key)?;
+        self.transport.stat_mtime(&full)
     }
 
     fn len(&self, key: &str) -> Result<u64, BackendError> {

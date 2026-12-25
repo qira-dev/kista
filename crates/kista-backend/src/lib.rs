@@ -115,6 +115,15 @@ pub fn validate_key(key: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// `Sun, 06 Nov 1994 08:49:37 GMT` -> Unix seconds.
+pub(crate) fn http_date_secs(value: &str) -> Option<u64> {
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 fn map_io_err(path: &str, err: io::Error) -> BackendError {
     match err.kind() {
         io::ErrorKind::NotFound => BackendError::NotFound(path.to_string()),

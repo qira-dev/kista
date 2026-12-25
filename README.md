@@ -7,7 +7,7 @@
 *FastCDC chunking, BLAKE3 content addressing, zstd compression, and XChaCha20-Poly1305 authenticated encryption with full Linux POSIX fidelity, crash-safe incremental snapshots, and pluggable storage backends (`local`, `S3`, `SFTP`, `WebDAV`)—single static Rust binary, no background daemon, no telemetry.*
 
 [![CI](https://github.com/qira-dev/kista/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/kista/actions/workflows/ci.yml)
-[![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v3.3.0)
+[![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v4.4.0)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust MSRV](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](Cargo.toml)
 [![Backends](https://img.shields.io/badge/Backends-Local_%7C_S3_%7C_SFTP_%7C_WebDAV-teal.svg)](#remote-backends--kistatoml)
@@ -128,36 +128,36 @@ Unstripped `glibc` `M5` dogfood build (`3.6 MB`, `--features backend-webdav,serv
 | **Full verify (`--sample 100`)** | Full repository | **1.44 s** | Read-only (`BLAKE3` + AEAD) | `~260 MiB` |
 | **Cold-DR restore** | Zero cache, passphrase only (`16` files) | **13.15 s** | Byte-for-byte clean + orphan `.tmp` resilient | `~260 MiB` |
 
-*Prebuilt `v3.3.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.41 MB` (`2.30 MiB`) `.tar.gz`, `2.03 MB` (`1.93 MiB`) `.deb`, `2.41 MB` (`2.30 MiB`) `.rpm`.*
+*Prebuilt `v4.4.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.41 MB` (`2.30 MiB`) `.tar.gz`, `2.03 MB` (`1.93 MiB`) `.deb`, `2.41 MB` (`2.30 MiB`) `.rpm`.*
 
 ---
 
 ## Install
 
-### Prebuilt Release Packages (`v3.3.0` — SHA-256 Verified)
+### Prebuilt Release Packages (`v4.4.0` — SHA-256 Verified)
 
-Download assets from [GitHub Releases](https://github.com/qira-dev/kista/releases/tag/v3.3.0) (built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on every `v*` tag):
+Download assets from [GitHub Releases](https://github.com/qira-dev/kista/releases/tag/v4.4.0) (built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on every `v*` tag):
 
 ```bash
 # Ubuntu / Debian (.deb)
-sudo apt install ./kista_3.3.0_amd64.deb
+sudo apt install ./kista_4.4.0_amd64.deb
 
 # Fedora / AlmaLinux / RHEL (.rpm)
-sudo dnf install ./kista-3.3.0-1.x86_64.rpm
+sudo dnf install ./kista-4.4.0-1.x86_64.rpm
 
 # Arch Linux (PKGBUILD)
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v3.3.0/PKGBUILD
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v4.4.0/PKGBUILD
 makepkg -si
 
 # Portable static archive (x86_64-unknown-linux-musl — any Linux distro)
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v3.3.0/kista-v3.3.0-x86_64-unknown-linux-musl.tar.gz
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v3.3.0/SHA256SUMS
-grep " kista-v3.3.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
-tar -xzf kista-v3.3.0-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 0755 kista-v3.3.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v4.4.0/kista-v4.4.0-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v4.4.0/SHA256SUMS
+grep " kista-v4.4.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
+tar -xzf kista-v4.4.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 kista-v4.4.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
 
 # Container image (GHCR — includes ca-certificates & openssh-client)
-docker run --rm ghcr.io/qira-dev/kista:v3.3.0 --version
+docker run --rm ghcr.io/qira-dev/kista:v4.4.0 --version
 ```
 
 Verified installer script (installs `kista` + shell completions into `~/.local` after checking `SHA256SUMS`):
@@ -207,7 +207,7 @@ kista restore --repo /path/to/repo --password-file ~/.config/kista/passphrase --
 
 ## CLI Command Reference
 
-All **15 subcommands** (`13` in default build, `14` in prebuilt release packages with `serve`, `15` with `--all-features`; global flags: `--json`, `--password-file <PATH>`, `--config <PATH>`):
+All **17 subcommands** (`15` in default build, `16` in prebuilt release packages with `serve`, `17` with `--all-features`; global flags: `--repo`, `--password-file <PATH>`, `--recovery-key-file <PATH>`, `--config <PATH>`, `--json`, `--color <auto|always|never>`, `--theme <ansi|dark|light>`):
 
 | Subcommand | Purpose | Key Flags |
 | :--- | :--- | :--- |
@@ -216,16 +216,33 @@ All **15 subcommands** (`13` in default build, `14` in prebuilt release packages
 | `plan` | Dry-run source scan reporting file count and logical bytes | `--source <PATH>` |
 | `backup` | Incremental encrypted backup with optional direct `execve` hooks | `--repo`, `--source`, `--one-file-system`, `--cross-file-systems`, `--exclude`, `--pre-hook`, `--post-hook`, `--hook-timeout-secs`, `--release-lock-before-hook` |
 | `snapshots` | List committed snapshots with timestamps, sizes, and warning counts | `--repo` |
-| `restore` | Symlink-safe restore into target directory | `--repo`, `--snapshot`, `--target`, `--allow-lossy-metadata`, `--strict-metadata` |
+| `ls` | List the files inside a snapshot | `--repo`, `--snapshot`, `[PATH]` |
+| `restore` | Symlink-safe restore into an **empty or new** directory | `--repo`, `--snapshot`, `--target`, `--allow-lossy-metadata`, `--strict-metadata` |
 | `verify` | Verify pack IDs, AEAD tags, and chunk hashes | `--repo`, `--sample <1..=100>` |
-| `prune` | Two-phase safe prune of unreferenced packfiles (dry-run by default) | `--repo`, `--grace-hours <N>`, `--apply` |
+| `forget` | Remove snapshots by ID or retention count (dry-run by default) | `--repo`, `<ID>…` or `--keep-last <N>`, `--apply`, `--yes` |
+| `prune` | Two-phase safe prune of unreferenced packfiles (dry-run by default) | `--repo`, `--grace-hours <N>`, `--apply`, `--yes` |
 | `repack` | Rewrite packfiles above dead-space threshold (dry-run by default) | `--repo`, `--dead-threshold <1..=100>`, `--apply` |
-| `unlock` | Safely remove stale local advisory lock files (probes `flock` + inode) | `--repo`, `--stale` |
+| `unlock` | Safely remove stale local advisory lock files (probes `flock` + inode) | `--repo`, `--stale`, `--yes` |
 | `doctor` | Inspect repository config presence and object counts | `--repo` |
 | `status` | Show repository pack/index/snapshot summary | `--repo` |
 | `mount` | Read-only FUSE snapshot browser (`--features mount`) | `--repo`, `--snapshot`, `--mountpoint` |
 | `serve` | Append-only HTTP repository server (`--features serve-append`) | `--repo`, `--bind`, `--token-env`, `--print-systemd-unit` |
 | `version` | Print binary version, repo format version, and JSON schema version | `--json` |
+
+### Full-screen interface
+
+`kista --repo <REPO> [--source <DIR>]` with no command opens it (needs a terminal, at least 80×24).
+Tabs: Snapshots, Backup, Verify, Prune, Doctor. Press `?` for the keys.
+
+### Destructive commands
+
+`forget --apply` and `prune --apply` ask you to type the repository name; `unlock --stale` asks too.
+Without a terminal (cron, CI) they need `--yes`, so **existing scripts must add it**.
+
+### Color
+
+Six roles and three themes (`ansi` is the default and uses your terminal's palette). `NO_COLOR`,
+`FORCE_COLOR`, `--color`, and `color` / `theme` in `kista.toml` are honoured.
 
 ### Exit Code Matrix
 

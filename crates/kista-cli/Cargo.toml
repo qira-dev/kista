@@ -19,15 +19,20 @@ backend-webdav = ["kista-backend/backend-webdav"]
 
 [dependencies]
 clap.workspace = true
+crossterm = { version = "0.28", default-features = false, features = ["events"] }
 kista-backend.workspace = true
 kista-crypto.workspace = true
 kista-meta.workspace = true
 kista-mount = { workspace = true, optional = true }
 kista-repo.workspace = true
 kista-serve = { workspace = true, optional = true }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 serde.workspace = true
 serde_json.workspace = true
+signal-hook = "0.3"
+zeroize.workspace = true
 toml.workspace = true
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

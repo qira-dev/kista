@@ -1,5 +1,5 @@
 # fish completion for kista
-set -l commands init config-check plan backup snapshots restore verify prune repack unlock doctor status mount serve version help
+set -l commands init config-check plan backup snapshots ls restore verify forget prune repack unlock doctor status mount serve version help
 
 complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a init -d "Initialize a new encrypted repository"
 complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a config-check -d "Validate kista.toml"
@@ -16,14 +16,19 @@ complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a status -d
 complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a mount -d "Mount snapshot read-only via FUSE"
 complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a serve -d "Run append-only HTTP server"
 complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a version -d "Print version metadata"
+complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a ls -d "List files inside a snapshot"
+complete -c kista -f -n "not __fish_seen_subcommand_from $commands" -a forget -d "Remove snapshots (preview by default)"
 
 # Global flags
 complete -c kista -l json -d "Emit deterministic JSON on stdout"
 complete -c kista -l password-file -r -F -d "Read passphrase from 0600 file"
+complete -c kista -l recovery-key-file -r -F -d "Read recovery key from 0600 file"
+complete -c kista -l color -r -f -a "auto always never" -d "When to use color"
+complete -c kista -l theme -r -f -a "ansi dark light" -d "Color theme"
 complete -c kista -l config -r -F -d "Optional kista.toml configuration file"
 
 # Subcommand flags
-complete -c kista -n "__fish_seen_subcommand_from init backup snapshots restore verify prune repack unlock doctor status mount serve" -l repo -r -F -d "Repository path or remote URI"
+complete -c kista -n "__fish_seen_subcommand_from init backup snapshots ls restore verify forget prune repack unlock doctor status mount serve" -l repo -r -F -d "Repository path or remote URI"
 complete -c kista -n "__fish_seen_subcommand_from plan backup" -l source -r -F -d "Source directory"
 complete -c kista -n "__fish_seen_subcommand_from backup" -l one-file-system -d "Stay on a single filesystem"
 complete -c kista -n "__fish_seen_subcommand_from backup" -l cross-file-systems -d "Allow crossing mount points"
@@ -32,16 +37,18 @@ complete -c kista -n "__fish_seen_subcommand_from backup" -l pre-hook -r -F -d "
 complete -c kista -n "__fish_seen_subcommand_from backup" -l post-hook -r -F -d "Post-backup hook executable"
 complete -c kista -n "__fish_seen_subcommand_from backup" -l hook-timeout-secs -r -d "Hook timeout in seconds"
 complete -c kista -n "__fish_seen_subcommand_from backup" -l release-lock-before-hook -d "Release flock before post-hook"
-complete -c kista -n "__fish_seen_subcommand_from restore mount" -l snapshot -r -d "Snapshot ID"
+complete -c kista -n "__fish_seen_subcommand_from ls restore mount" -l snapshot -r -d "Snapshot ID"
 complete -c kista -n "__fish_seen_subcommand_from restore" -l target -r -F -d "Target restore directory"
 complete -c kista -n "__fish_seen_subcommand_from restore" -l allow-lossy-metadata -d "Tolerate unprivileged metadata loss"
 complete -c kista -n "__fish_seen_subcommand_from restore" -l strict-metadata -d "Fail on any metadata restoration error"
 complete -c kista -n "__fish_seen_subcommand_from verify" -l sample -r -d "Percentage of chunks to verify (1..=100)"
 complete -c kista -n "__fish_seen_subcommand_from prune" -l grace-hours -r -d "Minimum grace period in hours"
-complete -c kista -n "__fish_seen_subcommand_from prune repack" -l apply -d "Actually apply changes (omit for dry-run)"
+complete -c kista -n "__fish_seen_subcommand_from forget prune repack" -l apply -d "Actually apply changes (omit for dry-run)"
 complete -c kista -n "__fish_seen_subcommand_from repack" -l dead-threshold -r -d "Dead byte percentage threshold (1..=100)"
 complete -c kista -n "__fish_seen_subcommand_from unlock" -l stale -d "Explicitly remove stale lock files"
 complete -c kista -n "__fish_seen_subcommand_from mount" -l mountpoint -r -F -d "FUSE mountpoint directory"
 complete -c kista -n "__fish_seen_subcommand_from serve" -l bind -r -d "Bind address"
 complete -c kista -n "__fish_seen_subcommand_from serve" -l token-env -r -d "Env var holding bearer token"
 complete -c kista -n "__fish_seen_subcommand_from serve" -l print-systemd-unit -d "Print hardened systemd unit and exit"
+complete -c kista -n "__fish_seen_subcommand_from forget" -l keep-last -r -d "Keep newest N per host and source"
+complete -c kista -n "__fish_seen_subcommand_from forget prune unlock" -l yes -d "Do not ask for confirmation"

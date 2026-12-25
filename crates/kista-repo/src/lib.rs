@@ -5,7 +5,10 @@
 //! little-endian EOF footer (`KEND`), `16 MiB` trailer cap, and strict commit ordering:
 //! `packs/<ab>/<pack-id>` -> `index/<index-id>` -> `snapshots/<snapshot-id>`.
 
+pub mod progress;
 pub mod remote_lock;
+
+pub use progress::{Observer, Phase, Silent, Update};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -15,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kista_backend::{BackendError, StorageBackend};
 use kista_chunker::{
-    blake3_hash, chunk_bytes, compress_if_smaller, decompress_exact, ChunkConfig, ChunkerError,
+    blake3_hash, chunk_reader, compress_if_smaller, decompress_exact, ChunkConfig, ChunkerError,
     DEFAULT_ZSTD_LEVEL,
 };
 use kista_crypto::{
@@ -65,6 +68,10 @@ pub enum RepoError {
     UnsafeReclaim(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("the repository is locked by {} (pid {}) on {}", .0.command, .0.pid, .0.host)]
+    LockBusy(Box<remote_lock::RemoteLock>),
 }
 
 // ==================== CBOR SCHEMAS ====================
@@ -175,12 +182,81 @@ pub struct SnapshotManifest {
     pub files_total: u64,
     pub logical_bytes: u64,
     pub warnings_count: u64,
+    /// What the backup that made this snapshot did. Missing in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<SnapshotStats>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotStats {
+    /// Encrypted bytes written to new packs.
+    pub added_bytes: u64,
+    pub new_chunks: u64,
+    pub reused_chunks: u64,
+    /// Time from the start of the backup until the snapshot was written.
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct BackupOptions {
     pub one_file_system: bool,
     pub excludes: Vec<String>,
+}
+
+/// What a backup of `source` would read, using the same selection rules as the backup itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanSummary {
+    pub files: u64,
+    pub bytes: u64,
+    pub unreadable: u64,
+}
+
+pub fn scan_tree(source: &Path, opts: &BackupOptions) -> Result<ScanSummary, RepoError> {
+    let root_dev = FileMeta::from_std(&fs::metadata(source)?).dev;
+    let mut out = ScanSummary::default();
+    let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
+    while let Some((dir, rel_segs)) = stack.pop() {
+        if is_virtual_fs(&dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            out.unreadable += 1;
+            continue;
+        };
+        for entry in entries.filter_map(|r| r.ok()) {
+            let raw_name = os_str_to_bytes(&entry.file_name());
+            if validate_entry_name(&raw_name).is_err() {
+                out.unreadable += 1;
+                continue;
+            }
+            let mut child_segs = rel_segs.clone();
+            child_segs.push(raw_name);
+            if matches_exclude(&segments_to_rel_bytes(&child_segs), &opts.excludes) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                out.unreadable += 1;
+                continue;
+            };
+            let fm = FileMeta::from_std(&meta);
+            if opts.one_file_system && fm.dev != root_dev && fm.kind != EntryKind::Symlink {
+                continue;
+            }
+            match fm.kind {
+                EntryKind::Directory => stack.push((path, child_segs)),
+                EntryKind::Regular => {
+                    out.files += 1;
+                    if fm.nlink <= 1 || seen_inodes.insert((fm.dev, fm.ino)) {
+                        out.bytes = out.bytes.saturating_add(fm.size);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Default for BackupOptions {
@@ -201,12 +277,16 @@ pub struct BackupSummary {
     pub reused_chunks: u64,
     pub written_pack_bytes: u64,
     pub warnings_count: u64,
+    /// Regular files in the snapshot (`files_total` also counts directories and links).
+    pub regular_files: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct VerifyReport {
     pub packs_checked: usize,
     pub chunks_checked: usize,
+    /// Live chunks in the repository; `chunks_checked` is smaller when sampling.
+    pub chunks_total: usize,
     pub snapshots_checked: usize,
     pub ok: bool,
     pub errors: Vec<String>,
@@ -762,7 +842,19 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         source: &Path,
         opts: &BackupOptions,
     ) -> Result<BackupSummary, RepoError> {
-        let mut existing_index = self.load_index_map()?;
+        self.backup_dir_observed(source, opts, &Silent)
+    }
+
+    /// Like [`Self::backup_dir_with_options`], reporting progress and honouring cancellation.
+    /// A cancelled backup saves no snapshot; packs already written are reclaimed by `prune`.
+    pub fn backup_dir_observed(
+        &self,
+        source: &Path,
+        opts: &BackupOptions,
+        obs: &dyn Observer,
+    ) -> Result<BackupSummary, RepoError> {
+        let started = std::time::Instant::now();
+        let existing_index = self.load_index_map()?;
         let chunk_cfg = ChunkConfig {
             min_size: self.config.chunk_min,
             avg_size: self.config.chunk_avg,
@@ -771,7 +863,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
         let snap_key = self.master_key.derive_subkey(BlobKind::Snapshot);
 
-        let root_meta = FileMeta::from_std(&fs::symlink_metadata(source)?);
+        let root_meta = FileMeta::from_std(&fs::metadata(source)?);
         let root_dev = root_meta.dev;
 
         let mut pending_chunks: BTreeMap<[u8; 32], (Vec<u8>, u32, u8)> = BTreeMap::new();
@@ -785,6 +877,8 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let mut new_chunks: u64 = 0;
         let mut reused_chunks: u64 = 0;
         let mut warnings_count: u64 = 0;
+        let mut regular_files: u64 = 0;
+        let mut new_bytes: u64 = 0;
 
         let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
         while let Some((dir, rel_segs)) = stack.pop() {
@@ -802,6 +896,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             items.sort_by_key(|e| os_str_to_bytes(&e.file_name()));
 
             for entry in items {
+                if obs.is_cancelled() {
+                    return Err(RepoError::Cancelled);
+                }
                 let raw_name = os_str_to_bytes(&entry.file_name());
                 if validate_entry_name(&raw_name).is_err() {
                     warnings_count += 1;
@@ -926,9 +1023,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                     xattrs,
                                     sparse_extents: Vec::new(),
                                 });
+                                regular_files += 1;
                                 continue;
                             }
-                            seen_inodes.insert((fm.dev, fm.ino), child_segs.clone());
                         }
 
                         let mut f = match open_nofollow_read(&path) {
@@ -959,39 +1056,31 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                 && (extents[0].offset != 0 || extents[0].len != fm.size))
                             || (fm.size > 0 && extents.is_empty());
 
-                        let mut data = Vec::new();
-                        let sparse_extents: Vec<(u64, u64)>;
-                        if is_sparse {
-                            sparse_extents = extents.iter().map(|e| (e.offset, e.len)).collect();
-                            let mut sparse_err = false;
-                            for ext in &extents {
-                                if f.seek(SeekFrom::Start(ext.offset)).is_err() {
-                                    sparse_err = true;
-                                    break;
-                                }
-                                let mut buf = vec![0u8; ext.len as usize];
-                                if f.read_exact(&mut buf).is_err() {
-                                    sparse_err = true;
-                                    break;
-                                }
-                                data.extend_from_slice(&buf);
-                            }
-                            if sparse_err {
-                                warnings_count += 1;
-                                continue;
-                            }
+                        // Chunks are read one at a time, so a large file never has to
+                        // fit in memory.
+                        let sparse_extents: Vec<(u64, u64)> = if is_sparse {
+                            extents.iter().map(|e| (e.offset, e.len)).collect()
                         } else {
-                            sparse_extents = Vec::new();
-                            if f.read_to_end(&mut data).is_err() {
-                                warnings_count += 1;
-                                continue;
+                            Vec::new()
+                        };
+                        let source: Box<dyn Read + '_> = if is_sparse {
+                            Box::new(ExtentReader::new(&mut f, &sparse_extents))
+                        } else {
+                            Box::new(&mut f)
+                        };
+                        let file_base = logical_bytes;
+                        let mut in_file = 0u64;
+                        let mut chunk_ids = Vec::new();
+                        let mut read_failed = false;
+                        for c in chunk_reader(source, chunk_cfg)? {
+                            if obs.is_cancelled() {
+                                return Err(RepoError::Cancelled);
                             }
-                        }
-
-                        logical_bytes = logical_bytes.saturating_add(fm.size);
-                        let chunks = chunk_bytes(&data, chunk_cfg)?;
-                        let mut chunk_ids = Vec::with_capacity(chunks.len());
-                        for c in chunks {
+                            let Ok(mut c) = c else {
+                                read_failed = true;
+                                break;
+                            };
+                            in_file = in_file.saturating_add(c.data.len() as u64);
                             chunk_ids.push(c.id);
                             if existing_index.contains_key(&c.id)
                                 || pending_chunks.contains_key(&c.id)
@@ -1011,6 +1100,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                     &payload,
                                 )?;
                                 pending_bytes = pending_bytes.saturating_add(env.len() as u64);
+                                new_bytes = new_bytes.saturating_add(env.len() as u64);
                                 pending_chunks.insert(c.id, (env, c.data.len() as u32, flags));
                                 new_chunks += 1;
                                 // Incremental pack flush to keep peak RAM bounded by pack_target_bytes.
@@ -1022,11 +1112,35 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                     let (_, w) = self.write_pack_and_index(to_flush)?;
                                     flushed_pack_bytes = flushed_pack_bytes.saturating_add(w);
                                     pending_bytes = 0;
-                                    existing_index = self.load_index_map()?;
                                 }
                             }
+                            c.data.zeroize();
+                            obs.progress(Update {
+                                files: regular_files + 1,
+                                current: Some(&path),
+                                new_bytes,
+                                reused_chunks,
+                                ..Update::new(Phase::Pack, file_base + in_file.min(fm.size), None)
+                            });
                         }
-                        data.zeroize();
+                        if read_failed {
+                            // Chunks already packed stay unreferenced until `prune`.
+                            warnings_count += 1;
+                            continue;
+                        }
+                        logical_bytes = logical_bytes.saturating_add(fm.size);
+                        regular_files += 1;
+                        // Only a file that is really in the snapshot can be a hardlink target.
+                        if fm.nlink > 1 {
+                            seen_inodes.insert((fm.dev, fm.ino), child_segs.clone());
+                        }
+                        obs.progress(Update {
+                            files: regular_files,
+                            current: Some(&path),
+                            new_bytes,
+                            reused_chunks,
+                            ..Update::new(Phase::Pack, logical_bytes, None)
+                        });
 
                         files.push(SnapshotFileEntry {
                             segments: child_segs,
@@ -1052,6 +1166,16 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             }
         }
 
+        if obs.is_cancelled() {
+            return Err(RepoError::Cancelled);
+        }
+        obs.progress(Update {
+            files: regular_files,
+            new_bytes,
+            reused_chunks,
+            ..Update::new(Phase::Commit, logical_bytes, None)
+        });
+
         // 1. Flush remaining immutable packfile + 2. commit authenticated index
         let written_pack_bytes = if !pending_chunks.is_empty() {
             let (_, written) = self.write_pack_and_index(pending_chunks)?;
@@ -1068,11 +1192,21 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             version: 1,
             created_at_ns: now_ns(),
             host,
-            source_root: source.to_string_lossy().into_owned(),
+            // Absolute, so that `.` in two different folders is never taken for one source.
+            source_root: fs::canonicalize(source)
+                .unwrap_or_else(|_| source.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
             files_total: files.len() as u64,
             logical_bytes,
             warnings_count,
             files,
+            stats: Some(SnapshotStats {
+                added_bytes: written_pack_bytes,
+                new_chunks,
+                reused_chunks,
+                duration_ms: started.elapsed().as_millis() as u64,
+            }),
         };
         let snap_cbor = cbor_encode(&manifest)?;
         let snap_id = blake3_hash(&snap_cbor);
@@ -1085,6 +1219,10 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             &snap_cbor,
         )?;
         let snap_id_hex = hex::encode(snap_id);
+        // The last point where a cancel (or a lost remote lock) still saves no snapshot.
+        if obs.is_cancelled() {
+            return Err(RepoError::Cancelled);
+        }
         self.backend
             .put_atomic(&format!("snapshots/{snap_id_hex}"), &snap_env)?;
 
@@ -1096,7 +1234,32 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             reused_chunks,
             written_pack_bytes,
             warnings_count,
+            regular_files,
         })
+    }
+
+    /// Delete snapshot manifests (full 64-hex IDs). Data stays in the packs until `prune`
+    /// reclaims it. Refuses to remove every snapshot, so a repository never ends up with none.
+    pub fn forget_snapshots(&self, ids: &[String]) -> Result<usize, RepoError> {
+        let existing: BTreeSet<String> = self
+            .backend
+            .list("snapshots/")?
+            .into_iter()
+            .map(|k| k.trim_start_matches("snapshots/").to_string())
+            .collect();
+        let unique: BTreeSet<&String> = ids.iter().collect();
+        if let Some(missing) = unique.iter().find(|id| !existing.contains(**id)) {
+            return Err(RepoError::SnapshotNotFound((*missing).clone()));
+        }
+        if !unique.is_empty() && unique.len() >= existing.len() {
+            return Err(RepoError::UnsafeReclaim(
+                "refusing to forget every snapshot; keep at least one".to_string(),
+            ));
+        }
+        for id in &unique {
+            self.backend.delete(&format!("snapshots/{id}"))?;
+        }
+        Ok(unique.len())
     }
 
     pub fn list_snapshots(&self) -> Result<Vec<(String, SnapshotManifest)>, RepoError> {
@@ -1151,6 +1314,17 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         target_dir: &Path,
         allow_lossy_metadata: bool,
     ) -> Result<u64, RepoError> {
+        self.restore_observed(id_prefix, target_dir, allow_lossy_metadata, &Silent)
+    }
+
+    /// Like [`Self::restore_with_options`], reporting progress and honouring cancellation.
+    pub fn restore_observed(
+        &self,
+        id_prefix: &str,
+        target_dir: &Path,
+        allow_lossy_metadata: bool,
+        obs: &dyn Observer,
+    ) -> Result<u64, RepoError> {
         let (_, manifest) = self.load_snapshot(id_prefix)?;
         let index = self.load_index_map()?;
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
@@ -1193,7 +1367,20 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let mut deferred_symlinks: Vec<(PathBuf, SnapshotFileEntry)> = Vec::new();
         let mut restored_count = 0u64;
 
+        let total_bytes: u64 = manifest
+            .files
+            .iter()
+            .filter(|f| {
+                EntryKind::from_u8(f.kind) == EntryKind::Regular && f.hardlink_target.is_none()
+            })
+            .fold(0u64, |acc, f| acc.saturating_add(f.size));
+        let mut done_bytes = 0u64;
+        let mut done_files = 0u64;
+
         for f in manifest.files {
+            if obs.is_cancelled() {
+                return Err(RepoError::Cancelled);
+            }
             let rel = segments_to_pathbuf(&f.segments)?;
             let dest = target_dir.join(&rel);
             let kind = EntryKind::from_u8(f.kind);
@@ -1274,31 +1461,54 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         continue;
                     }
 
-                    let mut file_bytes = Vec::with_capacity(f.size.min(64 * 1024 * 1024) as usize);
-                    for cid in &f.chunks {
-                        let loc = index
-                            .get(cid)
-                            .ok_or_else(|| RepoError::MissingChunk(hex::encode(cid)))?;
-                        let env = self.backend.get_range(
-                            &pack_key(&loc.pack_id),
-                            loc.offset,
-                            loc.stored_len as usize,
+                    // Writes the content into the temp file one chunk at a time.
+                    let fill = |out: &mut fs::File| -> Result<(), RepoError> {
+                        let mut writer = ContentWriter::new(
+                            out,
+                            f.size,
+                            &f.sparse_extents,
+                            f.chunks.is_empty(),
                         )?;
-                        let opened =
-                            open(&chunk_key, &self.config.repo_id, BlobKind::Chunk, cid, &env)?;
-                        let plain = if opened.flags & FLAG_ZSTD != 0 {
-                            decompress_exact(&opened.plaintext, loc.plain_len as usize)?
-                        } else {
-                            opened.plaintext
-                        };
-                        if blake3_hash(&plain) != *cid {
-                            return Err(RepoError::CorruptPack(format!(
-                                "BLAKE3 mismatch for chunk {}",
-                                hex::encode(cid)
-                            )));
+                        let mut so_far = 0u64;
+                        for cid in &f.chunks {
+                            if obs.is_cancelled() {
+                                return Err(RepoError::Cancelled);
+                            }
+                            let loc = index
+                                .get(cid)
+                                .ok_or_else(|| RepoError::MissingChunk(hex::encode(cid)))?;
+                            let env = self.backend.get_range(
+                                &pack_key(&loc.pack_id),
+                                loc.offset,
+                                loc.stored_len as usize,
+                            )?;
+                            let opened =
+                                open(&chunk_key, &self.config.repo_id, BlobKind::Chunk, cid, &env)?;
+                            let plain = if opened.flags & FLAG_ZSTD != 0 {
+                                decompress_exact(&opened.plaintext, loc.plain_len as usize)?
+                            } else {
+                                opened.plaintext
+                            };
+                            if blake3_hash(&plain) != *cid {
+                                return Err(RepoError::CorruptPack(format!(
+                                    "BLAKE3 mismatch for chunk {}",
+                                    hex::encode(cid)
+                                )));
+                            }
+                            writer.write(&plain)?;
+                            so_far = so_far.saturating_add(plain.len() as u64);
+                            obs.progress(Update {
+                                files: done_files,
+                                current: Some(&rel),
+                                ..Update::new(
+                                    Phase::Restore,
+                                    done_bytes + so_far.min(f.size),
+                                    Some(total_bytes),
+                                )
+                            });
                         }
-                        file_bytes.extend_from_slice(&plain);
-                    }
+                        writer.finish()
+                    };
 
                     // Walk parent directories strictly via dirfd + openat(O_DIRECTORY | O_NOFOLLOW)
                     // and publish via O_CREAT|O_EXCL|O_NOFOLLOW temp file -> fsync -> renameat.
@@ -1338,32 +1548,16 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                             RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()))
                         })?;
                         let mut out = fs::File::from(fd);
-                        if !f.sparse_extents.is_empty() {
-                            out.set_len(f.size)?;
-                            let mut cursor = 0usize;
-                            for &(off, len) in &f.sparse_extents {
-                                let len_usize = usize::try_from(len).map_err(|_| {
-                                    RepoError::CorruptPack("sparse extent length overflow".into())
-                                })?;
-                                let end = cursor.checked_add(len_usize).ok_or_else(|| {
-                                    RepoError::CorruptPack("sparse extent cursor overflow".into())
-                                })?;
-                                if end > file_bytes.len() {
-                                    return Err(RepoError::CorruptPack(
-                                        "sparse extent exceeds restored payload".to_string(),
-                                    ));
-                                }
-                                out.seek(SeekFrom::Start(off))?;
-                                out.write_all(&file_bytes[cursor..end])?;
-                                cursor = end;
-                            }
-                        } else if f.chunks.is_empty() && f.size > 0 {
-                            // All-hole sparse file: restore exact logical size without writing zero blocks.
-                            out.set_len(f.size)?;
-                        } else {
-                            out.write_all(&file_bytes)?;
+                        if let Err(e) = fill(&mut out).and_then(|()| Ok(out.sync_all()?)) {
+                            drop(out);
+                            // A cancelled or failed restore leaves no half-written temp file.
+                            let _ = rustix::fs::unlinkat(
+                                dir_ref,
+                                tmp_name.as_str(),
+                                rustix::fs::AtFlags::empty(),
+                            );
+                            return Err(e);
                         }
-                        out.sync_all()?;
                         drop(out);
                         renameat(dir_ref, tmp_name.as_str(), dir_ref, leaf_os).map_err(|e| {
                             RepoError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()))
@@ -1379,8 +1573,11 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                             .write(true)
                             .create_new(true)
                             .open(&tmp_path)?;
-                        out.write_all(&file_bytes)?;
-                        out.sync_all()?;
+                        if let Err(e) = fill(&mut out).and_then(|()| Ok(out.sync_all()?)) {
+                            drop(out);
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(e);
+                        }
                         drop(out);
                         fs::rename(&tmp_path, &dest)?;
                     }
@@ -1403,6 +1600,13 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         allow_lossy_metadata,
                     )?;
                     restored_count += 1;
+                    done_bytes = done_bytes.saturating_add(f.size);
+                    done_files += 1;
+                    obs.progress(Update {
+                        files: done_files,
+                        current: Some(&rel),
+                        ..Update::new(Phase::Restore, done_bytes, Some(total_bytes))
+                    });
                 }
             }
         }
@@ -1817,17 +2021,33 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 
     /// Integrity audit checking pack headers/BLAKE3 + a deterministic `sample_pct%` of chunks.
     pub fn verify_sample(&self, sample_pct: u8) -> Result<VerifyReport, RepoError> {
+        self.verify_observed(sample_pct, &Silent)
+    }
+
+    /// Like [`Self::verify_sample`], reporting progress and honouring cancellation.
+    pub fn verify_observed(
+        &self,
+        sample_pct: u8,
+        obs: &dyn Observer,
+    ) -> Result<VerifyReport, RepoError> {
         let pct = sample_pct.clamp(1, 100);
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
         let mut report = VerifyReport {
             packs_checked: 0,
             chunks_checked: 0,
+            chunks_total: 0,
             snapshots_checked: 0,
             ok: true,
             errors: Vec::new(),
         };
 
-        for key in self.backend.list("packs/")? {
+        let pack_list = self.backend.list("packs/")?;
+        let pack_total = pack_list.len() as u64;
+        for (n, key) in pack_list.into_iter().enumerate() {
+            if obs.is_cancelled() {
+                return Err(RepoError::Cancelled);
+            }
+            obs.progress(Update::new(Phase::Packs, n as u64, Some(pack_total)));
             let file_name = key.rsplit('/').next().unwrap_or("");
             let mut expected_pack_id = [0u8; 32];
             if hex::decode_to_slice(file_name, &mut expected_pack_id).is_err() {
@@ -1878,17 +2098,21 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             .into_iter()
             .filter(|(cid, _)| live_chunks.contains(cid))
             .collect();
-        let total = index.len();
-        let step = if pct == 100 || total == 0 {
-            1
-        } else {
-            (100 / pct as usize).max(1)
-        };
+        report.chunks_total = index.len();
+        // Evenly spread sample of exactly `pct` percent (rounded up).
+        let selected: Vec<_> = index
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| (*i as u64 * u64::from(pct)) % 100 < u64::from(pct))
+            .map(|(_, c)| c)
+            .collect();
+        let selected_total = selected.len() as u64;
 
-        for (i, (cid, loc)) in index.into_iter().enumerate() {
-            if pct < 100 && i % step != 0 && i != 0 {
-                continue;
+        for (n, (cid, loc)) in selected.into_iter().enumerate() {
+            if obs.is_cancelled() {
+                return Err(RepoError::Cancelled);
             }
+            obs.progress(Update::new(Phase::Chunks, n as u64, Some(selected_total)));
             match self.backend.get_range(
                 &pack_key(&loc.pack_id),
                 loc.offset,
@@ -1950,6 +2174,107 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 /// Walk/create relative directory segments strictly via `dirfd + openat(..., O_DIRECTORY | O_NOFOLLOW)`
 /// so a symlink anywhere inside `target_dir` can never redirect extraction outside `target_dir`.
 #[cfg(unix)]
+/// Reads the data extents of a sparse file back to back, skipping the holes.
+struct ExtentReader<'a> {
+    file: &'a mut fs::File,
+    extents: std::slice::Iter<'a, (u64, u64)>,
+    left: u64,
+}
+
+impl<'a> ExtentReader<'a> {
+    fn new(file: &'a mut fs::File, extents: &'a [(u64, u64)]) -> Self {
+        Self {
+            file,
+            extents: extents.iter(),
+            left: 0,
+        }
+    }
+}
+
+impl Read for ExtentReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.left == 0 {
+            let Some(&(offset, len)) = self.extents.next() else {
+                return Ok(0);
+            };
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.left = len;
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let got = self.file.read(&mut buf[..want])?;
+        if got == 0 && want > 0 {
+            // The file shrank while it was being read.
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= got as u64;
+        Ok(got)
+    }
+}
+
+/// Writes a file's content in order, placing sparse data back at its offsets.
+struct ContentWriter<'a> {
+    out: &'a mut fs::File,
+    extents: &'a [(u64, u64)],
+    next: usize,
+    left: u64,
+}
+
+impl<'a> ContentWriter<'a> {
+    fn new(
+        out: &'a mut fs::File,
+        size: u64,
+        extents: &'a [(u64, u64)],
+        no_content: bool,
+    ) -> Result<Self, RepoError> {
+        // Holes (including a file that is one big hole) come from setting the length.
+        if !extents.is_empty() || no_content {
+            out.set_len(size)?;
+        }
+        Ok(Self {
+            out,
+            extents,
+            next: 0,
+            left: 0,
+        })
+    }
+
+    fn write(&mut self, mut data: &[u8]) -> Result<(), RepoError> {
+        if self.extents.is_empty() {
+            self.out.write_all(data)?;
+            return Ok(());
+        }
+        while !data.is_empty() {
+            if self.left == 0 {
+                let &(offset, len) = self.extents.get(self.next).ok_or_else(|| {
+                    RepoError::CorruptPack("content is longer than its sparse extents".into())
+                })?;
+                self.next += 1;
+                self.out.seek(SeekFrom::Start(offset))?;
+                self.left = len;
+                continue;
+            }
+            let take = data
+                .len()
+                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            self.out.write_all(&data[..take])?;
+            self.left -= take as u64;
+            data = &data[take..];
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), RepoError> {
+        if self.left > 0 || self.extents[self.next..].iter().any(|&(_, len)| len > 0) {
+            return Err(RepoError::CorruptPack(
+                "sparse extent exceeds restored payload".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn ensure_subdir_nofollow(
     root: &std::os::fd::OwnedFd,
     segments: &[Vec<u8>],
@@ -2415,6 +2740,7 @@ mod tests {
             files_total: 2,
             logical_bytes: 0,
             warnings_count: 0,
+            stats: None,
             files: vec![
                 SnapshotFileEntry {
                     segments: vec![b"linkdir".to_vec()],

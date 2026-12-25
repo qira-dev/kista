@@ -13,6 +13,8 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 pub enum ChunkerError {
     #[error("invalid FastCDC sizes: require 0 < min ({min}) < avg ({avg}) < max ({max})")]
     InvalidSizes { min: u32, avg: u32, max: u32 },
+    #[error("reading the input failed: {0}")]
+    ReadFailed(String),
     #[error("zstd compression failed: {0}")]
     CompressFailed(String),
     #[error("zstd decompression failed: {0}")]
@@ -85,6 +87,24 @@ pub fn chunk_bytes(data: &[u8], cfg: ChunkConfig) -> Result<Vec<Chunk>, ChunkerE
     Ok(chunks)
 }
 
+/// The same chunks as [`chunk_bytes`], read from a stream one at a time: at most about
+/// `max_size` bytes are held, however long the input is.
+pub fn chunk_reader<'a, R: Read + 'a>(
+    reader: R,
+    cfg: ChunkConfig,
+) -> Result<impl Iterator<Item = Result<Chunk, ChunkerError>> + 'a, ChunkerError> {
+    cfg.validate()?;
+    let stream = fastcdc::v2020::StreamCDC::new(reader, cfg.min_size, cfg.avg_size, cfg.max_size);
+    Ok(stream.map(|item| {
+        item.map(|c| Chunk {
+            id: blake3_hash(&c.data),
+            offset: c.offset,
+            data: c.data,
+        })
+        .map_err(|e| ChunkerError::ReadFailed(e.to_string()))
+    }))
+}
+
 /// Compress with Zstd only if the result is strictly smaller than `input`.
 /// Returns `(payload, is_compressed)`.
 pub fn compress_if_smaller(input: &[u8], level: i32) -> Result<(Vec<u8>, bool), ChunkerError> {
@@ -134,6 +154,42 @@ pub fn decompress_exact(input: &[u8], expected_plain_len: usize) -> Result<Vec<u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streamed_chunks_match_in_memory_chunks() {
+        // Existing repositories only keep deduplicating if both cut at the same places.
+        let cfg = ChunkConfig {
+            min_size: 4 * 1024,
+            avg_size: 16 * 1024,
+            max_size: 64 * 1024,
+        };
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let data: Vec<u8> = (0..700 * 1024)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if (i / 100_000) % 2 == 0 {
+                    state as u8
+                } else {
+                    0
+                }
+            })
+            .collect();
+        for len in [0, 1, 4096, 65_536, 65_537, data.len()] {
+            let whole = chunk_bytes(&data[..len], cfg).expect("slice");
+            let streamed: Vec<Chunk> = chunk_reader(&data[..len], cfg)
+                .expect("config")
+                .collect::<Result<_, _>>()
+                .expect("stream");
+            let key = |c: &Chunk| (c.offset, c.data.len(), c.id);
+            assert_eq!(
+                whole.iter().map(key).collect::<Vec<_>>(),
+                streamed.iter().map(key).collect::<Vec<_>>(),
+                "length {len}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

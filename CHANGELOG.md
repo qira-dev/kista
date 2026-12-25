@@ -2,6 +2,27 @@
 
 All notable changes to `kista` are documented in this file.
 
+## [4.4.0] - 2026-12-25
+
+### Added
+- Full-screen interface (`kista` with `--repo` and no command).
+- `forget` (by ID or `--keep-last N`), `ls`, `--recovery-key-file`, hidden passphrase prompt, `--color`, `--theme`, and `color` / `theme` keys in `kista.toml`.
+- Solid block progress bar (`█`/`░`), bold percentage, and live transfer rate (`MiB/s`) on running jobs.
+
+### Changed
+- **Breaking:** `prune --apply` needs `--yes` without a terminal; so do `forget --apply` and `unlock`.
+- **Breaking:** `restore` refuses a target that is not empty.
+- Snapshots record the source folder as an absolute path.
+- CLI colors follow the six-role color system with a restrained green accent (`ansi`: `Green`, `dark`: `#52B788`, `light`: `#1B6E4A`).
+
+### Fixed
+- Wired `release_locks_on_signal()` into plain CLI commands so remote locks are released on `SIGINT`/`SIGTERM`/`SIGHUP`.
+- Guarded small-terminal footer layout in the startup view against `height < 2` underflow.
+- Removed unused `AppState.local` field and `ParsedRepoUri` import in the UI.
+- `restore` could overwrite files in a non-empty target; an empty `--snapshot` was accepted.
+- `plan` / `status` reported success for a wrong path; `--json` errors were plain text.
+- `--keep-last` never groups older snapshots that hold a relative source path.
+
 ## [3.3.0] - 2026-12-24
 
 ### Added

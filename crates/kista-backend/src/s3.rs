@@ -624,6 +624,13 @@ impl StorageBackend for S3Backend {
         cl.parse::<u64>()
             .map_err(|_| BackendError::IntegrityMismatch("invalid Content-Length".to_string()))
     }
+
+    fn mtime_unix_secs(&self, key: &str) -> Result<Option<u64>, BackendError> {
+        validate_key(key)?;
+        let full = self.full_key(key);
+        let resp = self.signed_request("HEAD", &full, "", &[], None)?;
+        Ok(resp.header("Last-Modified").and_then(crate::http_date_secs))
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.3.0"
+version = "4.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -36,10 +36,10 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 zeroize = { version = "1.8", features = ["derive"] }
 zstd = "0.13"
 
-kista-crypto = { version = "3.3.0", path = "crates/kista-crypto" }
-kista-chunker = { version = "3.3.0", path = "crates/kista-chunker" }
-kista-backend = { version = "3.3.0", path = "crates/kista-backend" }
-kista-meta = { version = "3.3.0", path = "crates/kista-meta" }
-kista-repo = { version = "3.3.0", path = "crates/kista-repo" }
-kista-serve = { version = "3.3.0", path = "crates/kista-serve" }
-kista-mount = { version = "3.3.0", path = "crates/kista-mount" }
+kista-crypto = { version = "4.4.0", path = "crates/kista-crypto" }
+kista-chunker = { version = "4.4.0", path = "crates/kista-chunker" }
+kista-backend = { version = "4.4.0", path = "crates/kista-backend" }
+kista-meta = { version = "4.4.0", path = "crates/kista-meta" }
+kista-repo = { version = "4.4.0", path = "crates/kista-repo" }
+kista-serve = { version = "4.4.0", path = "crates/kista-serve" }
+kista-mount = { version = "4.4.0", path = "crates/kista-mount" }

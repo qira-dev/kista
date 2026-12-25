@@ -514,6 +514,15 @@ impl StorageBackend for WebDavBackend {
             .parse::<u64>()
             .map_err(|_| BackendError::IntegrityMismatch(format!("invalid Content-Length '{raw}'")))
     }
+
+    fn mtime_unix_secs(&self, key: &str) -> Result<Option<u64>, BackendError> {
+        let url = self.url_for(key)?;
+        let resp = self
+            .apply_auth(self.agent.head(&url))
+            .call()
+            .map_err(|e| Self::send_error(e, key))?;
+        Ok(resp.header("Last-Modified").and_then(crate::http_date_secs))
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Verified installer for kista (checks SHA-256 against release SHA256SUMS).
-VERSION="${KISTA_VERSION:-3.3.0}"
+VERSION="${KISTA_VERSION:-4.4.0}"
 PREFIX="${KISTA_PREFIX:-$HOME/.local}"
 ARCH="$(uname -m)"
 OS="$(uname -s)"

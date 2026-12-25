@@ -12,5 +12,6 @@ default = []
 backend-webdav = []
 
 [dependencies]
+httpdate = "1"
 thiserror.workspace = true
 ureq.workspace = true
