@@ -69,7 +69,11 @@ fn home_has_header_rules_table_and_hints_at_80x24() {
     let state = loaded(2);
     let lines = draw_with(&state, 80, 24, &Symbols::unicode());
     assert!(lines[0].starts_with(" kista  /srv/prod-host1"));
-    assert!(lines[1].contains("1 Snapshots") && lines[1].contains("5 Doctor"));
+    assert!(
+        lines[1].contains("1 Snapshots")
+            && lines[1].contains("3 Restore")
+            && lines[1].contains("6 Doctor")
+    );
     assert!(lines[2].chars().all(|c| c == '─'));
     assert!(lines[22].chars().all(|c| c == '─'));
     assert!(lines[23].contains("q quit"));
@@ -152,7 +156,7 @@ fn backup_shows_a_percentage_only_when_the_total_is_known() {
 #[test]
 fn prune_defaults_to_no_and_reports_the_result() {
     let mut state = loaded(2);
-    state.on_key(Key::Char('4'));
+    state.on_key(Key::Char('5'));
     state.on_event(Event::Plan(PrunePlan {
         grace_hours: 48,
         unreferenced: 3,
@@ -173,7 +177,7 @@ fn prune_defaults_to_no_and_reports_the_result() {
 #[test]
 fn an_unchecked_lock_is_never_reported_as_free() {
     let mut state = loaded(1);
-    state.on_key(Key::Char('5'));
+    state.on_key(Key::Char('6'));
     state.on_event(Event::Doctor(Default::default()));
     let screen = draw(&state, 80, 24);
     assert!(screen.contains("not checked (remote repository)"));
@@ -198,7 +202,7 @@ fn ascii_locale_draws_only_ascii() {
 #[test]
 fn every_tab_survives_resizing() {
     let mut state = loaded(30);
-    for key in ['1', '2', '3', '4', '5', '?'] {
+    for key in ['1', '2', '3', '4', '5', '6', '?'] {
         state.on_key(Key::Char(key));
         for (width, height) in [(80, 24), (81, 25), (119, 24), (120, 30), (300, 90), (1, 1)] {
             draw(&state, width, height);

@@ -255,9 +255,19 @@ fn detail(v: &View<'_>, frame: &mut Frame, area: Rect, row: &SnapshotRow) {
         ]),
         field("paths", cut(&row.source_root)),
         field("previous", previous),
-        field("chunks", cut(&chunks)),
-        field("duration", duration),
     ];
+    if display_width(&chunks) <= value_w {
+        lines.push(field("chunks", chunks));
+    } else if let Some((head, rest)) = chunks.split_once(&format!(" {dot} ")) {
+        lines.push(field("chunks", head.to_string()));
+        lines.push(Line::from(vec![
+            Span::raw("            "),
+            v.muted(rest.to_string()),
+        ]));
+    } else {
+        lines.push(field("chunks", cut(&chunks)));
+    }
+    lines.push(field("duration", duration));
     if display_width(&command) <= value_w {
         lines.push(field("restore", command));
     } else {
@@ -324,7 +334,7 @@ fn files(v: &View<'_>, frame: &mut Frame, area: Rect) {
     paragraph(frame, area, lines);
 }
 
-fn restore_form(v: &View<'_>, frame: &mut Frame, area: Rect) {
+pub(super) fn restore_form(v: &View<'_>, frame: &mut Frame, area: Rect) {
     let Some(row) = v.state.restore_row() else {
         return;
     };

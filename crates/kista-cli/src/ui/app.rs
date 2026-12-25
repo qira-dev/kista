@@ -16,15 +16,17 @@ const PAGE: isize = 10;
 pub enum Tab {
     Snapshots,
     Backup,
+    Restore,
     Verify,
     Prune,
     Doctor,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Snapshots,
         Tab::Backup,
+        Tab::Restore,
         Tab::Verify,
         Tab::Prune,
         Tab::Doctor,
@@ -34,9 +36,10 @@ impl Tab {
         match self {
             Tab::Snapshots => "1 Snapshots",
             Tab::Backup => "2 Backup",
-            Tab::Verify => "3 Verify",
-            Tab::Prune => "4 Prune",
-            Tab::Doctor => "5 Doctor",
+            Tab::Restore => "3 Restore",
+            Tab::Verify => "4 Verify",
+            Tab::Prune => "5 Prune",
+            Tab::Doctor => "6 Doctor",
         }
     }
 
@@ -183,8 +186,9 @@ impl Action {
 
     pub fn tab(&self) -> Tab {
         match self {
-            Action::Load | Action::Restore { .. } | Action::Files(_) => Tab::Snapshots,
+            Action::Load | Action::Files(_) => Tab::Snapshots,
             Action::Backup(_) => Tab::Backup,
+            Action::Restore { .. } => Tab::Restore,
             Action::Verify => Tab::Verify,
             Action::Plan | Action::Apply(_) => Tab::Prune,
             Action::Doctor | Action::Unlock => Tab::Doctor,
@@ -313,6 +317,7 @@ pub struct AppState {
     pub pruned: Option<(usize, u64)>,
     pub verify: Option<(VerifyResult, Instant)>,
     pub backup: Option<BackupResult>,
+    pub restored: Option<RestoreResult>,
     pub doctor: Option<DoctorInfo>,
     /// A background read (preview, doctor, file list) is in flight.
     pub loading: bool,
@@ -351,6 +356,7 @@ impl AppState {
             pruned: None,
             verify: None,
             backup: None,
+            restored: None,
             doctor: None,
             loading: false,
             job: None,
@@ -516,6 +522,7 @@ impl AppState {
                     result.target,
                     result.elapsed.as_secs_f64()
                 ));
+                self.restored = Some(result);
             }
             Event::PruneDone { packs, bytes } => {
                 self.job = None;
@@ -765,7 +772,9 @@ impl AppState {
     fn restore_prompt(&mut self) -> Effect {
         if let Some(id) = self.selected_row().map(|r| r.id.clone()) {
             self.restore_id = id;
+            self.restored = None;
             self.input.clear();
+            self.tab = Tab::Restore;
             self.mode = Mode::RestoreTarget;
         }
         Effect::None
@@ -821,12 +830,12 @@ impl AppState {
                 self.help_return = self.mode;
                 self.mode = Mode::Help;
             }
-            Key::Char(c @ '1'..='5') => {
+            Key::Char(c @ '1'..='6') => {
                 return self.open_tab(Tab::ALL[c as usize - '1' as usize]);
             }
             Key::Left | Key::Right => {
-                let step = if key == Key::Right { 1 } else { 4 };
-                return self.open_tab(Tab::ALL[(self.tab.index() + step) % 5]);
+                let step = if key == Key::Right { 1 } else { 5 };
+                return self.open_tab(Tab::ALL[(self.tab.index() + step) % 6]);
             }
             Key::Char('b') => return self.open_tab(Tab::Backup),
             Key::Char('v') => return self.open_tab(Tab::Verify),
@@ -847,14 +856,16 @@ impl AppState {
                 if let Some(action) = self.error.as_ref().map(|e| e.action.clone()) {
                     return self.start(action);
                 }
-                if self.tab == Tab::Snapshots {
+                if self.tab == Tab::Snapshots || self.tab == Tab::Restore {
                     return self.restore_prompt();
                 }
             }
-            Key::Char('y') if self.tab == Tab::Snapshots => return self.copy_command(),
+            Key::Char('y') if self.tab == Tab::Snapshots || self.tab == Tab::Restore => {
+                return self.copy_command()
+            }
             Key::Char('/') if self.tab == Tab::Snapshots => self.mode = Mode::Filter,
             Key::Enter => return self.on_enter(),
-            _ if self.tab == Tab::Snapshots => self.move_selection(key),
+            _ if self.tab == Tab::Snapshots || self.tab == Tab::Restore => self.move_selection(key),
             Key::Up | Key::Down | Key::Char('j' | 'k') if self.can_prune() => {
                 self.confirm_yes = !self.confirm_yes;
             }
@@ -887,6 +898,7 @@ impl AppState {
             Tab::Backup if self.job.is_none() => {
                 return self.start(Action::Backup(self.source.clone()))
             }
+            Tab::Restore if self.job.is_none() => return self.restore_prompt(),
             Tab::Verify if self.job.is_none() => return self.start(Action::Verify),
             Tab::Doctor if self.job.is_none() => return self.start(Action::Doctor),
             Tab::Prune if self.can_prune() => {
@@ -949,12 +961,12 @@ mod tests {
     #[test]
     fn prune_defaults_to_no_and_needs_the_name() {
         let mut s = loaded();
-        assert_eq!(s.on_key(Key::Char('4')), Effect::Run(Action::Plan));
+        assert_eq!(s.on_key(Key::Char('5')), Effect::Run(Action::Plan));
         s.on_event(Event::Plan(plan()));
         assert_eq!(s.on_key(Key::Enter), Effect::None);
         assert_eq!(s.tab, Tab::Snapshots);
 
-        s.on_key(Key::Char('4'));
+        s.on_key(Key::Char('5'));
         s.on_event(Event::Plan(plan()));
         keys(&mut s, &[Key::Down, Key::Enter]);
         assert_eq!(s.mode, Mode::PruneType);

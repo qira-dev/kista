@@ -139,6 +139,7 @@ pub fn render(frame: &mut Frame, state: &AppState, theme: &Theme, sym: &Symbols)
         _ => match state.tab {
             Tab::Snapshots => snapshots::render(&view, frame, body),
             Tab::Backup => jobs::backup(&view, frame, body),
+            Tab::Restore => jobs::restore(&view, frame, body),
             Tab::Verify => jobs::verify(&view, frame, body),
             Tab::Prune => prune::render(&view, frame, body),
             Tab::Doctor => doctor::render(&view, frame, body),
@@ -273,6 +274,14 @@ fn hints(v: &View<'_>) -> Vec<(&'static str, &'static str)> {
             ("?", "help"),
             ("q", "quit"),
         ],
+        Tab::Restore => vec![
+            (sym.arrows, "snapshot"),
+            (sym.enter, "restore"),
+            ("y", "copy command"),
+            ("Esc", "back"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
         Tab::Verify => start("start verify"),
         Tab::Prune if s.can_prune() => choose,
         Tab::Prune => start_none(),
@@ -312,7 +321,7 @@ fn help(v: &View<'_>, frame: &mut Frame, area: Rect) {
     let tabs = format!("{} Tab", v.sym.side_arrows);
     let moves = format!("{} j k", v.sym.arrows);
     let keys: [(&str, &str); 15] = [
-        ("1-5", "switch tab"),
+        ("1-6", "switch tab"),
         (&tabs, "next or previous tab"),
         (&moves, "move"),
         (v.sym.enter, "open, or start what the tab does"),

@@ -276,6 +276,65 @@ pub fn backup(v: &View<'_>, frame: &mut Frame, area: Rect) {
     }
 }
 
+pub fn restore(v: &View<'_>, frame: &mut Frame, area: Rect) {
+    if v.state
+        .job
+        .as_ref()
+        .is_some_and(|j| matches!(j.action, Action::Restore { .. }))
+    {
+        return running(v, frame, area);
+    }
+    if busy(v, frame, area, "Restore") {
+        return;
+    }
+    if matches!(v.state.mode, Mode::RestoreTarget | Mode::RestoreConfirm) {
+        return super::snapshots::restore_form(v, frame, area);
+    }
+    let width = (area.width as usize).saturating_sub(17);
+    let mut lines = vec![Line::default()];
+    if let Some(done) = &v.state.restored {
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            v.ok(),
+            Span::raw(" "),
+            v.bold(format!("Restored {} entries", format_count(done.entries))),
+        ]));
+        lines.push(Line::default());
+        lines.push(v.field("into", truncate_middle(&done.target, width, v.sym)));
+        lines.push(v.field("elapsed", format!("{:.2} s", done.elapsed.as_secs_f64())));
+        lines.push(Line::default());
+        lines.push(Line::from(v.muted(format!(
+            " Press {} to restore another snapshot.",
+            v.sym.enter
+        ))));
+        return paragraph(frame, area, lines);
+    }
+    lines.push(Line::from(vec![Span::raw(" "), v.bold("Restore")]));
+    lines.push(Line::default());
+    let Some(row) = v.state.selected_row() else {
+        lines.push(Line::from(
+            "   No snapshots yet. Open 2 Backup to save the first one.",
+        ));
+        return paragraph(frame, area, lines);
+    };
+    let id = short(&row.id);
+    lines.push(v.field("snapshot", id.to_string()));
+    lines.push(v.field("files", format_count(row.files)));
+    lines.push(v.field("size", format_bytes_iec(row.logical_bytes)));
+    lines.push(v.field("from", truncate_middle(&row.source_root, width, v.sym)));
+    lines.push(Line::default());
+    lines.push(Line::from(format!(
+        "   Press {} to choose an empty folder and restore.",
+        v.sym.enter
+    )));
+    lines.push(Line::default());
+    lines.push(Line::from(v.muted(format!(
+        "   {} chooses another snapshot. Nothing is ever overwritten.",
+        v.sym.arrows
+    ))));
+    paragraph(frame, area, lines);
+}
+
 pub fn verify(v: &View<'_>, frame: &mut Frame, area: Rect) {
     if v.state
         .job

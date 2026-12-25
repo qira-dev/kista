@@ -233,6 +233,12 @@ enum Commands {
         #[arg(long)]
         print_systemd_unit: bool,
     },
+    /// Change the repository passphrase without rewriting backup data.
+    Passwd {
+        /// File holding the new passphrase (mode 0600).
+        #[arg(long, value_name = "FILE")]
+        new_password_file: Option<PathBuf>,
+    },
     /// Print version information.
     Version,
 }
@@ -397,6 +403,7 @@ fn run(ctx: &mut Ctx, command: Commands) -> CmdResult {
             token_env,
             print_systemd_unit,
         } => ctx.serve(&bind, &token_env, print_systemd_unit),
+        Commands::Passwd { new_password_file } => ctx.passwd(new_password_file.as_deref()),
         Commands::Version => ctx.version(),
     }
 }

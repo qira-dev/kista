@@ -24,7 +24,7 @@ pub fn render(v: &View<'_>, frame: &mut Frame, area: Rect) {
             ])
         } else if let Some(job) = &state.job {
             Line::from(format!(
-                "   {} is running. Wait for it, then press 5.",
+                "   {} is running. Wait for it, then press 6.",
                 job.action.name()
             ))
         } else {

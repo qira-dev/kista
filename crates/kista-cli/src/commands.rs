@@ -1219,6 +1219,60 @@ impl Ctx {
             .map_err(|e| Fail::fatal(format!("serve failed: {e}")))?;
         Ok(EXIT_OK)
     }
+
+    pub(crate) fn passwd(&self, new_password_file: Option<&Path>) -> CmdResult {
+        let target = self.target()?;
+        let _lock = repo::lock_repo(
+            &target.spec,
+            self.cfg.as_ref(),
+            &target.backend,
+            target.local.as_deref(),
+            true,
+            "passwd",
+        )?;
+        let repo = target.credential.open(&target.backend)?;
+
+        let new_pass = if let Some(path) = new_password_file {
+            let text = repo::read_private_file(path)?;
+            if text.is_empty() {
+                return Err(Fail::new(EXIT_AUTH_FAIL, "The new passphrase is empty"));
+            }
+            Zeroizing::new(text.as_bytes().to_vec())
+        } else if !self.ui.json && interactive() {
+            let first = self.prompt_passphrase("New passphrase: ")?;
+            let again = self.prompt_passphrase("Repeat new passphrase: ")?;
+            if first.as_slice() != again.as_slice() {
+                return Err(Fail::new(EXIT_AUTH_FAIL, "The passphrases do not match")
+                    .hint("Nothing was changed. Run kista passwd again."));
+            }
+            first
+        } else {
+            return Err(Fail::new(EXIT_AUTH_FAIL, "No new passphrase given")
+                .hint("Use --new-password-file FILE (mode 0600) or run interactively."));
+        };
+
+        let slot_id = repo
+            .change_passphrase(&new_pass, KdfParams::default())
+            .map_err(|e| Fail::fatal(format!("failed to change passphrase: {e}")))?;
+
+        if self.ui.json {
+            self.ui.emit_json(
+                true,
+                serde_json::json!({
+                    "repo": target.spec,
+                    "slot_id": short_id(&slot_id),
+                }),
+            );
+        } else {
+            self.ui.ok(&format!(
+                "Passphrase changed (key slot {})",
+                short_id(&slot_id)
+            ));
+            self.ui
+                .note("Backup data was not rewritten. Your recovery key still works.");
+        }
+        Ok(EXIT_OK)
+    }
 }
 
 pub(crate) fn short_id(id: &str) -> &str {

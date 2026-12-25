@@ -671,6 +671,90 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         &self.config
     }
 
+    /// Replace all passphrase key slots (`slot_kind == 1`) with a new passphrase while preserving
+    /// recovery key slots (`slot_kind == 2`).
+    ///
+    /// Writes and verifies the new slot before removing any old passphrase slot so an interrupted
+    /// call can never leave the repository without a working passphrase.
+    pub fn change_passphrase(
+        &self,
+        new_passphrase: &[u8],
+        kdf_params: KdfParams,
+    ) -> Result<String, RepoError> {
+        let mut old_passphrase_slots = Vec::new();
+        for kf in self.backend.list("keys/")? {
+            let Ok(bytes) = self.backend.get(&kf) else {
+                continue;
+            };
+            let Ok(slot): Result<KeySlotFile, _> = cbor_decode(&bytes) else {
+                continue;
+            };
+            if slot.slot_kind == 1 {
+                old_passphrase_slots.push(kf);
+            }
+        }
+
+        let mut new_slot_id = [0u8; 16];
+        fill_random(&mut new_slot_id)?;
+        let mut new_salt = [0u8; SALT_LEN];
+        fill_random(&mut new_salt)?;
+        let new_kek = derive_kek(new_passphrase, &new_salt, kdf_params)?;
+        let wrapped_master = wrap_master_key(
+            &new_kek,
+            &self.config.repo_id,
+            &new_slot_id,
+            &self.master_key,
+        )?;
+        drop(new_kek);
+
+        let new_slot = KeySlotFile {
+            version: 1,
+            slot_id: new_slot_id,
+            slot_kind: 1,
+            kdf_memory_kib: kdf_params.memory_kib,
+            kdf_iterations: kdf_params.iterations,
+            kdf_parallelism: kdf_params.parallelism,
+            salt: new_salt,
+            wrapped_master,
+        };
+        let new_slot_hex = hex::encode(new_slot_id);
+        let new_key_path = format!("keys/{new_slot_hex}");
+        self.backend
+            .put_atomic(&new_key_path, &cbor_encode(&new_slot)?)?;
+
+        // Read back and verify the new slot unlocks the exact same master key before deleting old ones.
+        let verify_bytes = self.backend.get(&new_key_path)?;
+        let verify_slot: KeySlotFile = cbor_decode(&verify_bytes)?;
+        let verify_kek = derive_kek(
+            new_passphrase,
+            &verify_slot.salt,
+            KdfParams {
+                memory_kib: verify_slot.kdf_memory_kib,
+                iterations: verify_slot.kdf_iterations,
+                parallelism: verify_slot.kdf_parallelism,
+            },
+        )?;
+        let verified_master = unwrap_master_key(
+            &verify_kek,
+            &self.config.repo_id,
+            &verify_slot.slot_id,
+            &verify_slot.wrapped_master,
+        )?;
+        drop(verify_kek);
+        if verified_master.as_bytes() != self.master_key.as_bytes() {
+            let _ = self.backend.delete(&new_key_path);
+            return Err(RepoError::AuthFailed);
+        }
+
+        for old_path in old_passphrase_slots {
+            if old_path != new_key_path {
+                self.backend.delete(&old_path)?;
+            }
+        }
+
+        Ok(new_slot_hex)
+    }
+
     /// Read, AEAD-decrypt, decompress, and BLAKE3-verify a single chunk by ID.
     pub fn read_chunk_bytes(
         &self,
@@ -2872,6 +2956,36 @@ mod tests {
         assert_eq!(pruned.unreferenced_packs, 1);
         assert_eq!(pruned.packs_deleted, 1);
         assert!(!backend.exists(orphan_key).expect("exists pruned"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn change_passphrase_swaps_slot_and_preserves_recovery_key() {
+        let tmp = std::env::temp_dir().join(format!("kista_change_pass_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo_dir = tmp.join("repo");
+        let backend = kista_backend::LocalBackend::new(repo_dir);
+        backend.ensure_root().expect("ensure root");
+
+        let (repo, recovery_hex) =
+            Repository::init(&backend, b"old-pass", fast_kdf()).expect("init");
+        let new_slot = repo
+            .change_passphrase(b"new-pass", fast_kdf())
+            .expect("change passphrase");
+        assert_eq!(new_slot.len(), 32);
+
+        assert!(matches!(
+            Repository::open_with_passphrase(&backend, b"old-pass"),
+            Err(RepoError::AuthFailed)
+        ));
+        let reopened =
+            Repository::open_with_passphrase(&backend, b"new-pass").expect("open with new pass");
+        assert_eq!(reopened.config().repo_id, repo.config().repo_id);
+
+        let via_recovery =
+            Repository::open_with_recovery_key(&backend, &recovery_hex).expect("open recovery");
+        assert_eq!(via_recovery.config().repo_id, repo.config().repo_id);
 
         let _ = fs::remove_dir_all(&tmp);
     }
