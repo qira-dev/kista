@@ -13,12 +13,14 @@ use kista_backend::sftp::{SftpBackend, SftpConfig, SystemSshTransport};
 #[cfg(feature = "backend-webdav")]
 use kista_backend::webdav::{WebDavBackend, WebDavConfig};
 use kista_backend::{BackendError, LocalBackend, StorageBackend};
-use kista_meta::{acquire_repo_lock, MetaError, RepoLock};
+use kista_meta::{
+    acquire_repo_lock, exclude_preset_patterns, MetaError, RepoLock, KNOWN_EXCLUDE_PRESETS,
+};
 use kista_repo::remote_lock::{
     acquire_remote_lock, list_remote_locks, refresh_remote_lock, release_remote_lock, RemoteLock,
     DEFAULT_LOCK_TTL_SECS,
 };
-use kista_repo::{RepoError, Repository};
+use kista_repo::{BackupOptions, RepoError, Repository};
 use serde::Deserialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -90,11 +92,179 @@ pub(crate) struct KistaConfig {
     #[serde(default)]
     pub(crate) theme: Option<ThemeName>,
     #[serde(default)]
+    pub(crate) excludes: Vec<String>,
+    #[serde(default)]
+    pub(crate) includes: Vec<String>,
+    #[serde(default)]
+    pub(crate) exclude_caches: bool,
+    #[serde(default)]
+    pub(crate) exclude_presets: Vec<String>,
+    #[serde(default)]
+    pub(crate) min_free: Option<String>,
+    #[serde(default)]
+    pub(crate) verify_sample: Option<u8>,
+    #[serde(default)]
+    pub(crate) sync: Option<bool>,
+    /// Direct argv array executed without a shell after backup succeeds.
+    #[serde(default)]
+    pub(crate) post_backup_hook: Vec<String>,
+    #[serde(default)]
+    pub(crate) hook_timeout_secs: Option<u64>,
+    #[serde(default)]
     s3: Option<S3TomlConfig>,
     #[serde(default)]
     sftp: Option<SftpTomlConfig>,
     #[serde(default)]
     webdav: Option<WebDavTomlConfig>,
+}
+
+/// Minimum clamped safety buffer: 512 MiB.
+pub(crate) const MIN_SAFETY_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum clamped safety buffer: 5 GiB.
+pub(crate) const MAX_SAFETY_BUFFER_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Default destination safety buffer: 1% of capacity, clamped to `[512 MiB, 5 GiB]`.
+pub(crate) fn default_safety_buffer(total_bytes: u64) -> u64 {
+    (total_bytes / 100).clamp(MIN_SAFETY_BUFFER_BYTES, MAX_SAFETY_BUFFER_BYTES)
+}
+
+/// Parse a human-friendly byte size such as `"512M"`, `"512MiB"`, `"3G"`, `"3GiB"`, `"1T"`, or raw bytes.
+pub(crate) fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty byte size".to_string());
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_str, unit_str) = s.split_at(split);
+    let num: f64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid byte size '{raw}'"))?;
+    if !num.is_finite() || num < 0.0 {
+        return Err(format!("invalid byte size '{raw}'"));
+    }
+    let mult: f64 = match unit_str.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1_000.0,
+        "ki" | "kib" => 1024.0,
+        "m" | "mb" => 1_000_000.0,
+        "mi" | "mib" => (1024.0_f64).powi(2),
+        "g" | "gb" => 1_000_000_000.0,
+        "gi" | "gib" => (1024.0_f64).powi(3),
+        "t" | "tb" => 1_000_000_000_000.0,
+        "ti" | "tib" => (1024.0_f64).powi(4),
+        _ => return Err(format!("unknown byte size unit in '{raw}'")),
+    };
+    Ok((num * mult).round() as u64)
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub(crate) struct SpaceCheck {
+    pub(crate) available_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) estimated_new_bytes: u64,
+    pub(crate) buffer_bytes: u64,
+    pub(crate) required_bytes: u64,
+    pub(crate) sufficient: bool,
+}
+
+/// Check available non-root space (`f_bavail * f_frsize`) on the local filesystem containing `path`.
+/// Returns `None` if `statvfs` is unsupported or unavailable.
+pub(crate) fn check_local_free_space(
+    path: &Path,
+    estimated_new_bytes: u64,
+    min_free_override: Option<u64>,
+) -> Option<SpaceCheck> {
+    #[cfg(unix)]
+    {
+        // Walk up until an existing path is found (for freshly chosen paths).
+        let mut probe = path;
+        while !probe.exists() {
+            probe = probe.parent()?;
+        }
+        let st = rustix::fs::statvfs(probe).ok()?;
+        if st.f_frsize == 0 || st.f_blocks == 0 {
+            return None;
+        }
+        let total_bytes = st.f_blocks.saturating_mul(st.f_frsize);
+        let available_bytes = st.f_bavail.saturating_mul(st.f_frsize);
+        let buffer_bytes = min_free_override.unwrap_or_else(|| default_safety_buffer(total_bytes));
+        let required_bytes = estimated_new_bytes.saturating_add(buffer_bytes);
+        Some(SpaceCheck {
+            available_bytes,
+            total_bytes,
+            estimated_new_bytes,
+            buffer_bytes,
+            required_bytes,
+            sufficient: available_bytes >= required_bytes,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, estimated_new_bytes, min_free_override);
+        None
+    }
+}
+
+/// Combine `kista.toml` settings, opt-in presets, and CLI flags using union precedence
+/// with explicit `!pattern` / `--include` overrides.
+pub(crate) fn build_backup_options(
+    cfg: Option<&KistaConfig>,
+    one_file_system: bool,
+    cli_excludes: &[String],
+    cli_includes: &[String],
+    cli_presets: &[String],
+    cli_exclude_caches: bool,
+    cli_no_sync: bool,
+) -> Result<BackupOptions, String> {
+    let mut excludes = Vec::new();
+    let mut includes = Vec::new();
+    let mut presets: Vec<String> = Vec::new();
+    let mut exclude_caches = cli_exclude_caches;
+    let mut sync_on_commit = !cli_no_sync;
+
+    if let Some(c) = cfg {
+        excludes.extend(c.excludes.iter().cloned());
+        includes.extend(c.includes.iter().cloned());
+        presets.extend(c.exclude_presets.iter().cloned());
+        exclude_caches = exclude_caches || c.exclude_caches;
+        if let Some(s) = c.sync {
+            if !cli_no_sync {
+                sync_on_commit = s;
+            }
+        }
+    }
+    presets.extend(cli_presets.iter().cloned());
+
+    // Expand opt-in presets (comma-separated allowed on CLI too).
+    let mut preset_patterns = Vec::new();
+    for raw in presets {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(pats) = exclude_preset_patterns(part) else {
+                return Err(format!(
+                    "unknown exclude preset '{part}' (valid: {})",
+                    KNOWN_EXCLUDE_PRESETS.join(", ")
+                ));
+            };
+            for pat in pats {
+                preset_patterns.push((*pat).to_string());
+            }
+        }
+    }
+
+    let mut final_excludes = preset_patterns;
+    final_excludes.extend(excludes);
+    final_excludes.extend(cli_excludes.iter().cloned());
+    includes.extend(cli_includes.iter().cloned());
+
+    Ok(BackupOptions {
+        one_file_system,
+        excludes: final_excludes,
+        includes,
+        exclude_caches,
+        sync_on_commit,
+    })
 }
 
 pub(crate) enum CliBackend {
@@ -461,6 +631,24 @@ pub(crate) fn validate_config_file(path: &Path) -> Result<KistaConfig, String> {
     }
     if let Some(ref r) = cfg.repo {
         let _ = parse_repo_uri(r)?;
+    }
+    if let Some(ref mf) = cfg.min_free {
+        let _ = parse_byte_size(mf)?;
+    }
+    if let Some(s) = cfg.verify_sample {
+        if !(1..=100).contains(&s) {
+            return Err(format!("verify_sample {s} must be between 1 and 100"));
+        }
+    }
+    for raw in &cfg.exclude_presets {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if exclude_preset_patterns(part).is_none() {
+                return Err(format!(
+                    "unknown exclude_preset '{part}' (valid: {})",
+                    KNOWN_EXCLUDE_PRESETS.join(", ")
+                ));
+            }
+        }
     }
     Ok(cfg)
 }
@@ -1001,5 +1189,59 @@ path_style = true
         assert_eq!(repo_name("s3://bucket/prod-host1/"), "prod-host1");
         assert_eq!(repo_name("/srv/repo"), "repo");
         assert_eq!(repo_name("repo"), "repo");
+    }
+
+    #[test]
+    fn safety_buffer_clamps_one_percent_between_512m_and_5g() {
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(default_safety_buffer(16 * gib), MIN_SAFETY_BUFFER_BYTES);
+        assert_eq!(default_safety_buffer(32 * gib), MIN_SAFETY_BUFFER_BYTES);
+        assert_eq!(default_safety_buffer(128 * gib), (128 * gib) / 100);
+        assert_eq!(default_safety_buffer(500 * gib), 5 * gib);
+        assert_eq!(default_safety_buffer(2048 * gib), MAX_SAFETY_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn parse_byte_size_handles_units_and_rejects_bad_input() {
+        assert_eq!(parse_byte_size("512MiB").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_byte_size("3G").unwrap(), 3_000_000_000);
+        assert_eq!(parse_byte_size("1024").unwrap(), 1024);
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("10XB").is_err());
+    }
+
+    #[test]
+    fn v55_config_is_backwards_compatible_and_rejects_unknown_keys() {
+        let minimal: KistaConfig = toml::from_str("version = 1\n").expect("minimal v1");
+        assert!(minimal.excludes.is_empty());
+        assert!(!minimal.exclude_caches);
+        assert!(minimal.post_backup_hook.is_empty());
+
+        let unknown: Result<KistaConfig, _> = toml::from_str("version = 1\nbogus_key = true\n");
+        assert!(unknown.is_err());
+
+        let full: KistaConfig = toml::from_str(
+            r#"
+version = 1
+excludes = ["*.tmp", "build/"]
+includes = ["keep.tmp"]
+exclude_caches = true
+exclude_presets = ["rust", "node"]
+min_free = "2GiB"
+verify_sample = 10
+sync = true
+post_backup_hook = ["/usr/bin/true", "--ok"]
+hook_timeout_secs = 20
+"#,
+        )
+        .expect("full v5.5 config");
+        let opts = build_backup_options(Some(&full), true, &["extra".into()], &[], &[], false, false)
+            .expect("build opts");
+        assert!(opts.exclude_caches);
+        assert!(opts.sync_on_commit);
+        assert!(opts.excludes.iter().any(|e| e == "target/"));
+        assert!(opts.excludes.iter().any(|e| e == "node_modules/"));
+        assert!(opts.excludes.iter().any(|e| e == "extra"));
+        assert_eq!(opts.includes, vec!["keep.tmp".to_string()]);
     }
 }

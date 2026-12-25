@@ -565,6 +565,85 @@ pub fn run_hook_execve(
     }
 }
 
+#[cfg(test)]
+mod v55_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn cachedir_tag_requires_exact_43_byte_signature() {
+        let base = std::env::temp_dir().join(format!("kista-ctag-{}", std::process::id()));
+        let valid_dir = base.join("valid");
+        let spoof_dir = base.join("spoof");
+        let empty_dir = base.join("empty");
+        fs::create_dir_all(&valid_dir).unwrap();
+        fs::create_dir_all(&spoof_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        fs::write(
+            valid_dir.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n# cache\n",
+        )
+        .unwrap();
+        fs::write(spoof_dir.join("CACHEDIR.TAG"), b"Signature: deadbeef").unwrap();
+        fs::write(empty_dir.join("CACHEDIR.TAG"), b"").unwrap();
+
+        assert!(is_valid_cachedir_tag(&valid_dir));
+        assert!(!is_valid_cachedir_tag(&spoof_dir));
+        assert!(!is_valid_cachedir_tag(&empty_dir));
+        assert!(!is_valid_cachedir_tag(&base));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gitignore_glob_negation_and_include_override() {
+        let excludes = vec![
+            "target/".to_string(),
+            "**/*.log".to_string(),
+            "!important.log".to_string(),
+        ];
+        assert!(match_exclude_rule(b"app/target/debug/bin", false, &excludes, &[]).is_some());
+        assert!(match_exclude_rule(b"a/b/c.log", false, &excludes, &[]).is_some());
+        assert!(match_exclude_rule(b"a/b/important.log", false, &excludes, &[]).is_none());
+        assert!(match_exclude_rule(
+            b"app/target/keep.bin",
+            false,
+            &excludes,
+            &["**/keep.bin".to_string()]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn presets_are_strictly_known_and_safe() {
+        for name in KNOWN_EXCLUDE_PRESETS {
+            let pats = exclude_preset_patterns(name).expect("known preset");
+            assert!(!pats.is_empty());
+        }
+        assert!(exclude_preset_patterns("browser-profiles").is_none());
+    }
+
+    #[test]
+    fn config_perm_guard_rejects_world_or_group_writable() {
+        let p = std::env::temp_dir().join(format!("kista-perm-{}.toml", std::process::id()));
+        fs::write(&p, "version = 1\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_config_safe_for_hook(&p).is_ok());
+
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_config_safe_for_hook(&p).is_ok());
+
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(verify_config_safe_for_hook(&p).is_err());
+
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(verify_config_safe_for_hook(&p).is_err());
+
+        let _ = fs::remove_file(&p);
+    }
+}
+
 /// Canonical default exclude patterns for Linux system backups.
 pub fn default_excludes() -> Vec<String> {
     vec![
@@ -574,27 +653,210 @@ pub fn default_excludes() -> Vec<String> {
     ]
 }
 
-/// Match a relative path (slash-separated raw bytes) against simple exact/prefix/suffix excludes.
-pub fn matches_exclude(rel_path: &[u8], excludes: &[String]) -> bool {
-    if excludes.is_empty() {
+/// Official Bryan Ford `CACHEDIR.TAG` 43-byte magic header signature.
+pub const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Supported opt-in exclude preset names (strictly regenerable build/cache/OS-junk only).
+pub const KNOWN_EXCLUDE_PRESETS: &[&str] = &["rust", "node", "python", "go", "java", "os-junk"];
+
+/// Return the exclude patterns for a named opt-in preset, or `None` if unknown.
+/// Presets NEVER include user data folders, browser profiles, or database/container volumes.
+pub fn exclude_preset_patterns(name: &str) -> Option<&'static [&'static str]> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "rust" => Some(&["target/"]),
+        "node" => Some(&["node_modules/", ".next/", ".nuxt/", ".pnpm-store/"]),
+        "python" => Some(&[
+            "__pycache__/",
+            "*.pyc",
+            ".pytest_cache/",
+            ".mypy_cache/",
+            ".ruff_cache/",
+            ".venv/",
+        ]),
+        "go" => Some(&["pkg/mod/"]),
+        "java" => Some(&[".gradle/", "build/", "target/", "*.class"]),
+        "os-junk" => Some(&[
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "*.swp",
+            "*.tmp",
+            "*~",
+        ]),
+        _ => None,
+    }
+}
+
+/// Strictly verify that `dir/CACHEDIR.TAG` exists (not a symlink) and begins with the
+/// exact 43-byte official `CACHEDIR.TAG` magic signature.
+pub fn is_valid_cachedir_tag(dir: &Path) -> bool {
+    use std::io::Read;
+    let tag_path = dir.join("CACHEDIR.TAG");
+    let Ok(mut file) = open_nofollow_read(&tag_path) else {
+        return false;
+    };
+    let mut header = [0u8; 43];
+    if file.read_exact(&mut header).is_err() {
         return false;
     }
-    let lossy = String::from_utf8_lossy(rel_path);
-    for pat in excludes {
-        let p = pat.trim_matches('/');
-        if p.is_empty() {
-            continue;
+    header == CACHEDIR_TAG_SIGNATURE
+}
+
+/// Verify that a config file is safe for loading a `post_backup_hook`:
+/// owned by the current effective user and not group/world-writable (`mode & 0o022 == 0`).
+pub fn verify_config_safe_for_hook(path: &Path) -> Result<(), MetaError> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path)?;
+        let mode = meta.mode() & 0o777;
+        let euid = rustix::process::geteuid().as_raw();
+        if meta.uid() != euid {
+            return Err(MetaError::HookFailed(format!(
+                "refusing post_backup_hook: '{}' is owned by uid {}, expected {euid}",
+                path.display(),
+                meta.uid()
+            )));
         }
-        if lossy == p || lossy.ends_with(&format!("/{p}")) || lossy.starts_with(&format!("{p}/")) {
-            return true;
+        if mode & 0o022 != 0 {
+            return Err(MetaError::HookFailed(format!(
+                "refusing post_backup_hook: '{}' is group/world-writable (mode {mode:#o})",
+                path.display()
+            )));
         }
-        if let Some(suffix) = p.strip_prefix('*') {
-            if lossy.ends_with(suffix) {
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Match a single glob pattern against a text segment (`*` matches any chars except `/`,
+/// `**` matches across `/`, `?` matches any single char except `/`).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<(usize, usize)> = None;
+    let mut star_d: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+            pi += 2;
+            if pi < p.len() && p[pi] == '/' {
+                pi += 1;
+            }
+            star_d = Some((pi, ti));
+            star_p = None;
+        } else if pi < p.len() && (p[pi] == '?' && t[ti] != '/' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            pi += 1;
+            star_p = Some((pi, ti));
+        } else if let Some((sp, st)) = star_p {
+            if t[st] == '/' {
+                if let Some((dp, dt)) = star_d {
+                    star_d = Some((dp, dt + 1));
+                    pi = dp;
+                    ti = dt + 1;
+                    star_p = None;
+                } else {
+                    return false;
+                }
+            } else {
+                star_p = Some((sp, st + 1));
+                pi = sp;
+                ti = st + 1;
+            }
+        } else if let Some((dp, dt)) = star_d {
+            star_d = Some((dp, dt + 1));
+            pi = dp;
+            ti = dt + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+        if pi < p.len() && p[pi] == '/' {
+            pi += 1;
+        }
+    }
+    pi == p.len()
+}
+
+/// Match a single gitignore-style relative rule against `rel_path` (slash-separated).
+fn single_rule_matches(raw_rule: &str, rel_path: &str, is_dir: bool) -> bool {
+    let rule = raw_rule.trim();
+    if rule.is_empty() || rule.starts_with('#') {
+        return false;
+    }
+    let dir_only = rule.ends_with('/');
+    let pat = rule.trim_start_matches('/').trim_end_matches('/');
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('/') {
+        if glob_match(pat, rel_path) {
+            return !dir_only || is_dir;
+        }
+        // Check if any ancestor directory matched the rule (so children are also excluded).
+        let mut idx = 0usize;
+        while let Some(pos) = rel_path[idx..].find('/') {
+            let prefix = &rel_path[..idx + pos];
+            if glob_match(pat, prefix) {
+                return true;
+            }
+            idx += pos + 1;
+        }
+        return false;
+    }
+    // Unanchored pattern: match any path segment (or directory ancestor segment).
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    for (i, seg) in segments.iter().enumerate() {
+        if glob_match(pat, seg) {
+            let seg_is_dir = is_dir || i + 1 < segments.len();
+            if !dir_only || seg_is_dir {
                 return true;
             }
         }
     }
     false
+}
+
+/// Evaluate `.gitignore`-style `excludes` (supporting `!pattern` negation) and explicit
+/// `includes` overrides. Returns `Some(winning_pattern)` if the path should be excluded.
+pub fn match_exclude_rule(
+    rel_path: &[u8],
+    is_dir: bool,
+    excludes: &[String],
+    includes: &[String],
+) -> Option<String> {
+    if excludes.is_empty() {
+        return None;
+    }
+    let lossy = String::from_utf8_lossy(rel_path);
+    let mut matched: Option<String> = None;
+    for pat in excludes {
+        let trimmed = pat.trim();
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            if single_rule_matches(neg, &lossy, is_dir) {
+                matched = None;
+            }
+        } else if single_rule_matches(trimmed, &lossy, is_dir) {
+            matched = Some(trimmed.to_string());
+        }
+    }
+    if matched.is_some() {
+        for inc in includes {
+            if single_rule_matches(inc, &lossy, is_dir) {
+                return None;
+            }
+        }
+    }
+    matched
+}
+
+/// Match a relative path (slash-separated raw bytes) against `.gitignore`-style excludes.
+pub fn matches_exclude(rel_path: &[u8], excludes: &[String]) -> bool {
+    match_exclude_rule(rel_path, false, excludes, &[]).is_some()
 }
 
 /// Full POSIX metadata snapshot.

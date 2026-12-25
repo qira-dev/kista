@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kista_backend::StorageBackend;
 use kista_crypto::KdfParams;
-use kista_meta::{run_hook_execve, EntryKind};
+use kista_meta::{run_hook_execve, verify_config_safe_for_hook, EntryKind};
 use kista_repo::remote_lock::{group_snapshots_by_host_path, remove_stale_remote_locks};
 use kista_repo::{
     scan_tree, BackupOptions, BackupSummary, PruneReport, RepoError, Repository, SnapshotFileEntry,
@@ -17,8 +17,8 @@ use kista_repo::{
 use zeroize::Zeroizing;
 
 use crate::output::{
-    ask, eline, interactive, out, prompt_hidden, Fail, Ui, EXIT_AUTH_FAIL, EXIT_FATAL, EXIT_OK,
-    EXIT_PARTIAL, EXIT_VERIFY_FAIL, SCHEMA_VERSION,
+    ask, eline, interactive, out, prompt_hidden, Fail, Ui, EXIT_AUTH_FAIL, EXIT_FATAL,
+    EXIT_HOOK_FAIL, EXIT_NO_SPACE, EXIT_OK, EXIT_PARTIAL, EXIT_VERIFY_FAIL, SCHEMA_VERSION,
 };
 use crate::repo::{self, CliBackend, Credential, KistaConfig, LockGuard, ParsedRepoUri};
 use crate::ui::symbols::{
@@ -48,8 +48,12 @@ struct Target {
 pub(crate) struct BackupArgs {
     pub source: PathBuf,
     pub opts: BackupOptions,
+    pub min_free_bytes: Option<u64>,
+    pub force: bool,
+    pub verify_sample: Option<u8>,
     pub pre_hook: Vec<String>,
     pub post_hook: Vec<String>,
+    pub post_hook_from_config: bool,
     pub hook_timeout: Duration,
     pub release_lock_before_hook: bool,
 }
@@ -242,6 +246,15 @@ impl Ctx {
                     "repo": cfg.repo,
                     "packfile_size_mib": cfg.packfile_size_mib.unwrap_or(32),
                     "release_lock_before_hook": cfg.release_lock_before_hook,
+                    "excludes": cfg.excludes,
+                    "includes": cfg.includes,
+                    "exclude_caches": cfg.exclude_caches,
+                    "exclude_presets": cfg.exclude_presets,
+                    "min_free": cfg.min_free,
+                    "verify_sample": cfg.verify_sample,
+                    "sync": cfg.sync.unwrap_or(true),
+                    "post_backup_hook": cfg.post_backup_hook,
+                    "hook_timeout_secs": cfg.hook_timeout_secs.unwrap_or(30),
                 }),
             );
         } else {
@@ -250,10 +263,26 @@ impl Ctx {
         Ok(EXIT_OK)
     }
 
-    pub(crate) fn plan(&self, source: &Path, opts: &BackupOptions) -> CmdResult {
+    pub(crate) fn plan(
+        &self,
+        source: &Path,
+        opts: &BackupOptions,
+        min_free_bytes: Option<u64>,
+    ) -> CmdResult {
         check_source(source)?;
         let scan = scan_tree(source, opts)?;
         let shown = clean(&source.display().to_string());
+        let local_repo = self
+            .spec()
+            .ok()
+            .and_then(|s| repo::parse_repo_uri(&s).ok())
+            .and_then(|p| match p {
+                ParsedRepoUri::Local(path) => Some(path),
+                _ => None,
+            });
+        let space = local_repo
+            .as_deref()
+            .and_then(|p| repo::check_local_free_space(p, scan.bytes, min_free_bytes));
         if self.ui.json {
             self.ui.emit_json(
                 true,
@@ -262,6 +291,13 @@ impl Ctx {
                     "files": scan.files,
                     "logical_bytes": scan.bytes,
                     "unreadable": scan.unreadable,
+                    "excluded_files": scan.excluded_files,
+                    "excluded_bytes": scan.excluded_bytes,
+                    "cachedir_tags": scan.cachedir_tags,
+                    "matched_rules": scan.matched_rules.iter().map(|(k, (f, b))| {
+                        serde_json::json!({ "rule": k, "files": f, "bytes": b })
+                    }).collect::<Vec<_>>(),
+                    "space_check": space,
                 }),
             );
         } else {
@@ -271,6 +307,31 @@ impl Ctx {
                 self.ui.sym.dot,
                 format_bytes_iec(scan.bytes)
             ));
+            if scan.excluded_files > 0 || !scan.cachedir_tags.is_empty() {
+                self.ui.detail(&format!(
+                    "excluded: {} ({})",
+                    plural(scan.excluded_files, "file"),
+                    format_bytes_iec(scan.excluded_bytes)
+                ));
+                for (rule, (f, b)) in &scan.matched_rules {
+                    self.ui.note(&format!(
+                        "  {rule}: {} ({})",
+                        plural(*f, "file"),
+                        format_bytes_iec(*b)
+                    ));
+                }
+            }
+            if let Some(sc) = space {
+                let status = if sc.sufficient { "OK" } else { "LOW" };
+                self.ui.detail(&format!(
+                    "destination space: {} free {} {} buffer {} {} needed ({status})",
+                    format_bytes_iec(sc.available_bytes),
+                    self.ui.sym.dot,
+                    format_bytes_iec(sc.buffer_bytes),
+                    self.ui.sym.dot,
+                    format_bytes_iec(sc.required_bytes),
+                ));
+            }
             if scan.unreadable > 0 {
                 self.ui.caution(&format!(
                     "{} could not be read",
@@ -360,38 +421,142 @@ impl Ctx {
         // Checked after the pre-hook, which may create the source (a database dump).
         check_source(&args.source)?;
         let repository = credential.open(&backend)?;
+
+        // Pre-backup destination free-space check (dedup-aware estimate + clamped safety buffer).
+        let (preflight_scan, estimated_new_bytes) = if local.is_some() {
+            repository.estimate_new_bytes(&args.source, &args.opts)?
+        } else {
+            if !self.ui.json {
+                self.ui.note(
+                    "Remote backend: skipping local statvfs free-space check.",
+                );
+            }
+            let scan = scan_tree(&args.source, &args.opts)?;
+            (scan, 0)
+        };
+        if let Some(ref repo_path) = local {
+            match repo::check_local_free_space(repo_path, estimated_new_bytes, args.min_free_bytes) {
+                Some(sc) if !sc.sufficient && !args.force => {
+                    let short = sc.required_bytes.saturating_sub(sc.available_bytes);
+                    return Err(Fail::new(
+                        EXIT_NO_SPACE,
+                        format!(
+                            "Not enough free space on destination: {} free, {} needed ({} est. new + {} safety buffer; {} short)",
+                            format_bytes_iec(sc.available_bytes),
+                            format_bytes_iec(sc.required_bytes),
+                            format_bytes_iec(sc.estimated_new_bytes),
+                            format_bytes_iec(sc.buffer_bytes),
+                            format_bytes_iec(short),
+                        ),
+                    )
+                    .hint("Free space, adjust excludes/--min-free, or pass --force to override."));
+                }
+                None if !self.ui.json => {
+                    self.ui.note(
+                        "Destination filesystem does not report statvfs space; skipping space check.",
+                    );
+                }
+                _ => {}
+            }
+        }
+
         let started = Instant::now();
         let sum = {
             let lost = lock.as_ref().map(LockGuard::lost).unwrap_or_default();
             let mut progress = self.ui.progress(None, Arc::clone(&lost));
             if progress.enabled {
-                let total = scan_tree(&args.source, &args.opts)?.bytes;
-                progress = self.ui.progress(Some(total), lost);
+                progress = self.ui.progress(Some(preflight_scan.bytes), lost);
             }
             repository.backup_dir_observed(&args.source, &args.opts, &progress)?
         };
         let elapsed = started.elapsed();
+
+        // Optional post-backup sampled verification (prioritizing newly written chunks).
+        let mut verify_failed = false;
+        if let Some(sample_pct) = args.verify_sample {
+            let lost = lock.as_ref().map(LockGuard::lost).unwrap_or_default();
+            let progress = self.ui.progress(None, lost);
+            let rep =
+                repository.verify_observed_prioritized(sample_pct, &sum.new_chunk_ids, &progress)?;
+            if !rep.ok {
+                verify_failed = true;
+                self.ui.fail(
+                    &Fail::new(
+                        EXIT_VERIFY_FAIL,
+                        format!(
+                            "Post-backup verify failed: {}",
+                            plural(rep.errors.len() as u64, "problem")
+                        ),
+                    )
+                    .hint(format!(
+                        "Snapshot {} was kept (never auto-deleted). Do not prune until resolved.",
+                        short_id(&sum.snapshot_id)
+                    )),
+                );
+                for err in &rep.errors {
+                    eline(format!("  {}", clean(err)));
+                }
+            } else if !self.ui.json {
+                self.ui.detail(&format!(
+                    "verified {} of {} chunks ({sample_pct}% sample, new chunks first)",
+                    format_count(rep.chunks_checked as u64),
+                    format_count(rep.chunks_total as u64)
+                ));
+            }
+        }
+
         if args.release_lock_before_hook {
             lock.take();
         }
+        let mut hook_failed = false;
         if !args.post_hook.is_empty() {
-            run_hook_execve(
-                &args.post_hook,
-                args.hook_timeout,
-                &[
-                    ("KISTA_PHASE", "post"),
-                    ("KISTA_SNAPSHOT_ID", &sum.snapshot_id),
-                ],
-            )
-            .map_err(|e| {
-                Fail::fatal(format!("post-hook failed: {e}")).hint(format!(
-                    "Snapshot {} was saved before the hook ran.",
-                    short_id(&sum.snapshot_id)
-                ))
-            })?;
+            if args.post_hook_from_config {
+                if let Some(ref cfg_path) = self.config_path {
+                    if let Err(e) = verify_config_safe_for_hook(cfg_path) {
+                        hook_failed = true;
+                        self.ui.warn(&e.to_string());
+                    }
+                }
+            }
+            if !hook_failed {
+                let bytes_added_s = sum.written_pack_bytes.to_string();
+                let files_total_s = sum.files_total.to_string();
+                let status_s = if verify_failed {
+                    "verify_failed"
+                } else if sum.warnings_count > 0 {
+                    "partial"
+                } else {
+                    "ok"
+                };
+                if let Err(e) = run_hook_execve(
+                    &args.post_hook,
+                    args.hook_timeout,
+                    &[
+                        ("KISTA_PHASE", "post"),
+                        ("KISTA_SNAPSHOT_ID", &sum.snapshot_id),
+                        ("KISTA_STATUS", status_s),
+                        ("KISTA_BYTES_ADDED", &bytes_added_s),
+                        ("KISTA_FILES_TOTAL", &files_total_s),
+                    ],
+                ) {
+                    hook_failed = true;
+                    self.ui.fail(
+                        &Fail::new(EXIT_HOOK_FAIL, format!("post-hook failed: {e}")).hint(format!(
+                            "Snapshot {} was saved and remains intact.",
+                            short_id(&sum.snapshot_id)
+                        )),
+                    );
+                }
+            }
         }
         drop(lock);
         self.report_backup(&sum, elapsed);
+        if verify_failed {
+            return Ok(EXIT_VERIFY_FAIL);
+        }
+        if hook_failed {
+            return Ok(EXIT_HOOK_FAIL);
+        }
         Ok(if sum.warnings_count > 0 {
             EXIT_PARTIAL
         } else {

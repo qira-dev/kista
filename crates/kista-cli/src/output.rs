@@ -23,6 +23,8 @@ pub const EXIT_PARTIAL: u8 = 3;
 pub const EXIT_LOCK_BUSY: u8 = 4;
 pub const EXIT_VERIFY_FAIL: u8 = 5;
 pub const EXIT_AUTH_FAIL: u8 = 6;
+pub const EXIT_NO_SPACE: u8 = 7;
+pub const EXIT_HOOK_FAIL: u8 = 8;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -34,6 +36,8 @@ pub fn exit_name(code: u8) -> &'static str {
         EXIT_LOCK_BUSY => "EXIT_LOCK_BUSY",
         EXIT_VERIFY_FAIL => "EXIT_VERIFY_FAIL",
         EXIT_AUTH_FAIL => "EXIT_AUTH_FAIL",
+        EXIT_NO_SPACE => "EXIT_NO_SPACE",
+        EXIT_HOOK_FAIL => "EXIT_HOOK_FAIL",
         _ => "EXIT_FATAL",
     }
 }

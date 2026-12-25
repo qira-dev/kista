@@ -1,0 +1,18 @@
+# Example systemd user service for kista-usb-backup.sh.
+# Copy to ~/.config/systemd/user/kista-usb-backup.service and customize Environment= lines.
+# NOTE: kista itself ships zero resident background daemons.
+
+[Unit]
+Description=Interactive kista USB Backup Prompt
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+Environment=KISTA_DISK_UUID=REPLACE-WITH-YOUR-DISK-UUID
+Environment=KISTA_BACKUP_SOURCE=%h
+Environment=KISTA_REPO_SUBDIR=kista-repo
+Environment=KISTA_VERIFY_SAMPLE=10
+ExecStart=%h/.local/bin/kista-usb-backup.sh
+
+[Install]
+WantedBy=default.target

@@ -308,10 +308,16 @@ fn run(ctx: &WorkerCtx, action: &Action) -> Result<(), Stop> {
         Action::Backup(source) => {
             check_source(source)?;
             ctx.send(Event::Phase(0));
-            let opts = BackupOptions {
-                one_file_system: true,
-                excludes: Vec::new(),
-            };
+            let opts = repo::build_backup_options(
+                ctx.cfg.as_ref(),
+                true,
+                &[],
+                &[],
+                &[],
+                false,
+                false,
+            )
+            .unwrap_or_else(|_| BackupOptions::default());
             let scan = scan_tree(source, &opts)?;
             ctx.send(Event::Scanned {
                 files: scan.files,

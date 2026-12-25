@@ -14,7 +14,6 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use kista_repo::BackupOptions;
 
 use crate::commands::{BackupArgs, CmdResult, Ctx};
 use crate::output::{out, Fail, Ui, EXIT_USAGE};
@@ -33,7 +32,7 @@ Examples:
 The repository can also come from KISTA_REPO or `repo` in kista.toml.
 The passphrase comes from --password-file, KISTA_PASSWORD, or a prompt.
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 partial, 4 locked, 5 verify failed, 6 auth failed.";
+Exit codes: 0 ok, 1 error, 2 usage, 3 partial, 4 locked, 5 verify failed, 6 auth failed, 7 no space, 8 hook failed.";
 
 #[derive(Parser)]
 #[command(
@@ -95,9 +94,21 @@ enum Commands {
         /// Folder to scan.
         #[arg(long, value_name = "DIR")]
         source: PathBuf,
-        /// Skip paths matching this pattern (repeatable).
+        /// Skip paths matching this gitignore-style pattern (repeatable; `!pattern` negates).
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
+        /// Keep paths matching this pattern even if excluded (repeatable).
+        #[arg(long, value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Skip directories containing a valid CACHEDIR.TAG (43-byte magic signature).
+        #[arg(long)]
+        exclude_caches: bool,
+        /// Opt-in exclude preset (rust, node, python, go, java, os-junk; repeatable or comma-separated).
+        #[arg(long, value_name = "NAME")]
+        exclude_preset: Vec<String>,
+        /// Override minimum free-space safety buffer (e.g., 512M, 3G).
+        #[arg(long, value_name = "SIZE")]
+        min_free: Option<String>,
         /// Also scan other filesystems mounted below the source.
         #[arg(long)]
         cross_file_systems: bool,
@@ -113,9 +124,33 @@ enum Commands {
         /// Also back up other filesystems mounted below the source.
         #[arg(long)]
         cross_file_systems: bool,
-        /// Skip paths matching this pattern (repeatable).
+        /// Skip paths matching this gitignore-style pattern (repeatable; `!pattern` negates).
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
+        /// Keep paths matching this pattern even if excluded (repeatable).
+        #[arg(long, value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Skip directories containing a valid CACHEDIR.TAG (43-byte magic signature).
+        #[arg(long)]
+        exclude_caches: bool,
+        /// Opt-in exclude preset (rust, node, python, go, java, os-junk; repeatable or comma-separated).
+        #[arg(long, value_name = "NAME")]
+        exclude_preset: Vec<String>,
+        /// Override minimum free-space safety buffer (e.g., 512M, 3G).
+        #[arg(long, value_name = "SIZE")]
+        min_free: Option<String>,
+        /// Proceed even when pre-backup free-space check reports insufficient space.
+        #[arg(long, alias = "ignore-space")]
+        force: bool,
+        /// Skip targeted POSIX fsync/fdatasync durability flush after writing.
+        #[arg(long)]
+        no_sync: bool,
+        /// Run sampled integrity verification immediately after backup (1-100%, new chunks first).
+        #[arg(long, value_name = "PERCENT")]
+        verify_sample: Option<u8>,
+        /// Show what would be backed up and excluded, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
         /// Program to run before the backup, without a shell (repeat for its arguments).
         #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
         pre_hook: Vec<String>,
@@ -123,8 +158,8 @@ enum Commands {
         #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
         post_hook: Vec<String>,
         /// Time limit for each hook, in seconds.
-        #[arg(long, default_value_t = 60, value_name = "SECONDS")]
-        hook_timeout_secs: u64,
+        #[arg(long, value_name = "SECONDS")]
+        hook_timeout_secs: Option<u64>,
         /// Release the repository lock before running the post-hook.
         #[arg(long)]
         release_lock_before_hook: bool,
@@ -333,35 +368,97 @@ fn run(ctx: &mut Ctx, command: Commands) -> CmdResult {
         Commands::Plan {
             source,
             exclude,
+            include,
+            exclude_caches,
+            exclude_preset,
+            min_free,
             cross_file_systems,
-        } => ctx.plan(
-            &source,
-            &BackupOptions {
-                one_file_system: !cross_file_systems,
-                excludes: exclude,
-            },
-        ),
+        } => {
+            let opts = repo::build_backup_options(
+                ctx.cfg.as_ref(),
+                !cross_file_systems,
+                &exclude,
+                &include,
+                &exclude_preset,
+                exclude_caches,
+                false,
+            )
+            .map_err(Fail::usage)?;
+            let min_free_bytes = min_free
+                .as_deref()
+                .or_else(|| ctx.cfg.as_ref().and_then(|c| c.min_free.as_deref()))
+                .map(repo::parse_byte_size)
+                .transpose()
+                .map_err(Fail::usage)?;
+            ctx.plan(&source, &opts, min_free_bytes)
+        }
         Commands::Backup {
             source,
             one_file_system,
             cross_file_systems,
             exclude,
+            include,
+            exclude_caches,
+            exclude_preset,
+            min_free,
+            force,
+            no_sync,
+            verify_sample,
+            dry_run,
             pre_hook,
             post_hook,
             hook_timeout_secs,
             release_lock_before_hook,
         } => {
+            let opts = repo::build_backup_options(
+                ctx.cfg.as_ref(),
+                one_file_system && !cross_file_systems,
+                &exclude,
+                &include,
+                &exclude_preset,
+                exclude_caches,
+                no_sync,
+            )
+            .map_err(Fail::usage)?;
+            let min_free_bytes = min_free
+                .as_deref()
+                .or_else(|| ctx.cfg.as_ref().and_then(|c| c.min_free.as_deref()))
+                .map(repo::parse_byte_size)
+                .transpose()
+                .map_err(Fail::usage)?;
+            if dry_run {
+                return ctx.plan(&source, &opts, min_free_bytes);
+            }
+            let verify_sample =
+                verify_sample.or_else(|| ctx.cfg.as_ref().and_then(|c| c.verify_sample));
+            if let Some(s) = verify_sample {
+                if !(1..=100).contains(&s) {
+                    return Err(Fail::usage("--verify-sample must be between 1 and 100"));
+                }
+            }
+            let timeout_secs = hook_timeout_secs
+                .or_else(|| ctx.cfg.as_ref().and_then(|c| c.hook_timeout_secs))
+                .unwrap_or(30)
+                .max(1);
             let release_lock_before_hook = release_lock_before_hook
                 || ctx.cfg.as_ref().is_some_and(|c| c.release_lock_before_hook);
+            let (effective_post_hook, post_hook_from_config) = if !post_hook.is_empty() {
+                (post_hook, false)
+            } else if let Some(ref cfg) = ctx.cfg {
+                (cfg.post_backup_hook.clone(), !cfg.post_backup_hook.is_empty())
+            } else {
+                (Vec::new(), false)
+            };
             ctx.backup(BackupArgs {
                 source,
-                opts: BackupOptions {
-                    one_file_system: one_file_system && !cross_file_systems,
-                    excludes: exclude,
-                },
+                opts,
+                min_free_bytes,
+                force,
+                verify_sample,
                 pre_hook,
-                post_hook,
-                hook_timeout: Duration::from_secs(hook_timeout_secs.max(1)),
+                post_hook: effective_post_hook,
+                post_hook_from_config,
+                hook_timeout: Duration::from_secs(timeout_secs),
                 release_lock_before_hook,
             })
         }

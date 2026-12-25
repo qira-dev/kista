@@ -26,9 +26,9 @@ use kista_crypto::{
     KdfParams, SecretKey, FLAG_METADATA, FLAG_ZSTD, SALT_LEN,
 };
 use kista_meta::{
-    create_fifo, detect_sparse_extents, is_virtual_fs, matches_exclude, open_nofollow_read,
-    os_str_to_bytes, read_xattrs, restore_ownership_mode_xattr, set_file_times_ns,
-    validate_entry_name, EntryKind, FileMeta, MetaError,
+    create_fifo, detect_sparse_extents, is_valid_cachedir_tag, is_virtual_fs, match_exclude_rule,
+    open_nofollow_read, os_str_to_bytes, read_xattrs, restore_ownership_mode_xattr,
+    set_file_times_ns, validate_entry_name, EntryKind, FileMeta, MetaError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -201,14 +201,64 @@ pub struct SnapshotStats {
 pub struct BackupOptions {
     pub one_file_system: bool,
     pub excludes: Vec<String>,
+    pub includes: Vec<String>,
+    pub exclude_caches: bool,
+    pub sync_on_commit: bool,
 }
 
 /// What a backup of `source` would read, using the same selection rules as the backup itself.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ScanSummary {
     pub files: u64,
     pub bytes: u64,
     pub unreadable: u64,
+    pub excluded_files: u64,
+    pub excluded_bytes: u64,
+    pub cachedir_tags: Vec<String>,
+    pub matched_rules: BTreeMap<String, (u64, u64)>,
+}
+
+fn tally_excluded_dir(
+    dir: &Path,
+    rule: &str,
+    root_dev: u64,
+    one_file_system: bool,
+    out: &mut ScanSummary,
+) {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    while let Some(d) = stack.pop() {
+        if is_virtual_fs(&d) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.filter_map(|r| r.ok()) {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let fm = FileMeta::from_std(&meta);
+            if one_file_system && fm.dev != root_dev && fm.kind != EntryKind::Symlink {
+                continue;
+            }
+            match fm.kind {
+                EntryKind::Directory => stack.push(path),
+                EntryKind::Regular => {
+                    files += 1;
+                    bytes = bytes.saturating_add(fm.size);
+                }
+                _ => {}
+            }
+        }
+    }
+    out.excluded_files = out.excluded_files.saturating_add(files);
+    out.excluded_bytes = out.excluded_bytes.saturating_add(bytes);
+    let slot = out.matched_rules.entry(rule.to_string()).or_insert((0, 0));
+    slot.0 = slot.0.saturating_add(files);
+    slot.1 = slot.1.saturating_add(bytes);
 }
 
 pub fn scan_tree(source: &Path, opts: &BackupOptions) -> Result<ScanSummary, RepoError> {
@@ -218,6 +268,12 @@ pub fn scan_tree(source: &Path, opts: &BackupOptions) -> Result<ScanSummary, Rep
     let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
     while let Some((dir, rel_segs)) = stack.pop() {
         if is_virtual_fs(&dir) {
+            continue;
+        }
+        if opts.exclude_caches && !rel_segs.is_empty() && is_valid_cachedir_tag(&dir) {
+            let label = String::from_utf8_lossy(&segments_to_rel_bytes(&rel_segs)).into_owned();
+            out.cachedir_tags.push(label);
+            tally_excluded_dir(&dir, "CACHEDIR.TAG", root_dev, opts.one_file_system, &mut out);
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -232,15 +288,30 @@ pub fn scan_tree(source: &Path, opts: &BackupOptions) -> Result<ScanSummary, Rep
             }
             let mut child_segs = rel_segs.clone();
             child_segs.push(raw_name);
-            if matches_exclude(&segments_to_rel_bytes(&child_segs), &opts.excludes) {
-                continue;
-            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 out.unreadable += 1;
                 continue;
             };
             let fm = FileMeta::from_std(&meta);
+            let is_dir = fm.kind == EntryKind::Directory;
+            if let Some(rule) = match_exclude_rule(
+                &segments_to_rel_bytes(&child_segs),
+                is_dir,
+                &opts.excludes,
+                &opts.includes,
+            ) {
+                if is_dir {
+                    tally_excluded_dir(&path, &rule, root_dev, opts.one_file_system, &mut out);
+                } else if fm.kind == EntryKind::Regular {
+                    out.excluded_files = out.excluded_files.saturating_add(1);
+                    out.excluded_bytes = out.excluded_bytes.saturating_add(fm.size);
+                    let slot = out.matched_rules.entry(rule).or_insert((0, 0));
+                    slot.0 = slot.0.saturating_add(1);
+                    slot.1 = slot.1.saturating_add(fm.size);
+                }
+                continue;
+            }
             if opts.one_file_system && fm.dev != root_dev && fm.kind != EntryKind::Symlink {
                 continue;
             }
@@ -264,6 +335,9 @@ impl Default for BackupOptions {
         Self {
             one_file_system: true,
             excludes: Vec::new(),
+            includes: Vec::new(),
+            exclude_caches: false,
+            sync_on_commit: true,
         }
     }
 }
@@ -279,6 +353,8 @@ pub struct BackupSummary {
     pub warnings_count: u64,
     /// Regular files in the snapshot (`files_total` also counts directories and links).
     pub regular_files: u64,
+    /// Chunk IDs newly written during this backup (used to prioritize `--verify-sample`).
+    pub new_chunk_ids: Vec<[u8; 32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -954,6 +1030,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let mut pending_bytes: u64 = 0;
         let mut flushed_pack_bytes: u64 = 0;
         let mut flushed_chunk_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut all_new_chunk_ids: Vec<[u8; 32]> = Vec::new();
         let pack_target_bytes = (self.config.pack_target_bytes as u64).max(16 * 1024 * 1024);
         let mut seen_inodes: BTreeMap<(u64, u64), Vec<Vec<u8>>> = BTreeMap::new();
         let mut files = Vec::new();
@@ -967,6 +1044,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
         while let Some((dir, rel_segs)) = stack.pop() {
             if is_virtual_fs(&dir) {
+                continue;
+            }
+            if opts.exclude_caches && !rel_segs.is_empty() && is_valid_cachedir_tag(&dir) {
                 continue;
             }
             let entries = match fs::read_dir(&dir) {
@@ -991,9 +1071,6 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                 let mut child_segs = rel_segs.clone();
                 child_segs.push(raw_name);
                 let rel_bytes = segments_to_rel_bytes(&child_segs);
-                if matches_exclude(&rel_bytes, &opts.excludes) {
-                    continue;
-                }
 
                 let path = entry.path();
                 let std_meta = match fs::symlink_metadata(&path) {
@@ -1004,6 +1081,11 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                     }
                 };
                 let fm = FileMeta::from_std(&std_meta);
+                let is_dir = fm.kind == EntryKind::Directory;
+                if match_exclude_rule(&rel_bytes, is_dir, &opts.excludes, &opts.includes).is_some()
+                {
+                    continue;
+                }
                 if opts.one_file_system && fm.dev != root_dev && fm.kind != EntryKind::Symlink {
                     continue;
                 }
@@ -1011,7 +1093,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
 
                 match fm.kind {
                     EntryKind::Directory => {
-                        if is_virtual_fs(&path) {
+                        if is_virtual_fs(&path)
+                            || (opts.exclude_caches && is_valid_cachedir_tag(&path))
+                        {
                             continue;
                         }
                         files.push(SnapshotFileEntry {
@@ -1186,6 +1270,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                                 pending_bytes = pending_bytes.saturating_add(env.len() as u64);
                                 new_bytes = new_bytes.saturating_add(env.len() as u64);
                                 pending_chunks.insert(c.id, (env, c.data.len() as u32, flags));
+                                all_new_chunk_ids.push(c.id);
                                 new_chunks += 1;
                                 // Incremental pack flush to keep peak RAM bounded by pack_target_bytes.
                                 if pending_bytes >= pack_target_bytes {
@@ -1319,7 +1404,108 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             written_pack_bytes,
             warnings_count,
             regular_files,
+            new_chunk_ids: all_new_chunk_ids,
         })
+    }
+
+    /// Dedup-aware preflight estimate of bytes that a backup would write to storage.
+    /// When the repository has no snapshots yet, returns raw logical bytes from `scan_tree`
+    /// quickly; on repeat backups, chunks files against the existing index to avoid false-positive
+    /// low-space aborts.
+    pub fn estimate_new_bytes(
+        &self,
+        source: &Path,
+        opts: &BackupOptions,
+    ) -> Result<(ScanSummary, u64), RepoError> {
+        let scan = scan_tree(source, opts)?;
+        let existing_index = self.load_index_map()?;
+        if existing_index.is_empty() {
+            let bytes = scan.bytes;
+            return Ok((scan, bytes));
+        }
+        let chunk_cfg = ChunkConfig {
+            min_size: self.config.chunk_min,
+            avg_size: self.config.chunk_avg,
+            max_size: self.config.chunk_max,
+        };
+        let root_dev = FileMeta::from_std(&fs::metadata(source)?).dev;
+        let mut seen_chunks: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut new_bytes = 0u64;
+        let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
+        while let Some((dir, rel_segs)) = stack.pop() {
+            if is_virtual_fs(&dir) {
+                continue;
+            }
+            if opts.exclude_caches && !rel_segs.is_empty() && is_valid_cachedir_tag(&dir) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|r| r.ok()) {
+                let raw_name = os_str_to_bytes(&entry.file_name());
+                if validate_entry_name(&raw_name).is_err() {
+                    continue;
+                }
+                let mut child_segs = rel_segs.clone();
+                child_segs.push(raw_name);
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let fm = FileMeta::from_std(&meta);
+                let is_dir = fm.kind == EntryKind::Directory;
+                if match_exclude_rule(
+                    &segments_to_rel_bytes(&child_segs),
+                    is_dir,
+                    &opts.excludes,
+                    &opts.includes,
+                )
+                .is_some()
+                {
+                    continue;
+                }
+                if opts.one_file_system && fm.dev != root_dev && fm.kind != EntryKind::Symlink {
+                    continue;
+                }
+                match fm.kind {
+                    EntryKind::Directory => stack.push((path, child_segs)),
+                    EntryKind::Regular => {
+                        if fm.nlink > 1 && !seen_inodes.insert((fm.dev, fm.ino)) {
+                            continue;
+                        }
+                        let Ok(mut f) = open_nofollow_read(&path) else {
+                            continue;
+                        };
+                        let extents = detect_sparse_extents(&f, fm.size);
+                        let is_sparse = extents.len() > 1
+                            || extents
+                                .first()
+                                .is_some_and(|e| e.offset != 0 || e.len != fm.size);
+                        let sparse_extents: Vec<(u64, u64)> = if is_sparse {
+                            extents.iter().map(|e| (e.offset, e.len)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let reader: Box<dyn Read + '_> = if is_sparse {
+                            Box::new(ExtentReader::new(&mut f, &sparse_extents))
+                        } else {
+                            Box::new(&mut f)
+                        };
+                        if let Ok(chunks) = chunk_reader(reader, chunk_cfg) {
+                            for c in chunks.flatten() {
+                                if !existing_index.contains_key(&c.id) && seen_chunks.insert(c.id) {
+                                    new_bytes = new_bytes.saturating_add(c.data.len() as u64);
+                                }
+                            }
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok((scan, new_bytes))
     }
 
     /// Delete snapshot manifests (full 64-hex IDs). Data stays in the packs until `prune`
@@ -2114,6 +2300,18 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         sample_pct: u8,
         obs: &dyn Observer,
     ) -> Result<VerifyReport, RepoError> {
+        self.verify_observed_prioritized(sample_pct, &[], obs)
+    }
+
+    /// Like [`Self::verify_observed`], checking `priority_chunks` (e.g. newly written chunks
+    /// from the just-committed snapshot) first before filling the remaining sample budget
+    /// evenly across existing chunks.
+    pub fn verify_observed_prioritized(
+        &self,
+        sample_pct: u8,
+        priority_chunks: &[[u8; 32]],
+        obs: &dyn Observer,
+    ) -> Result<VerifyReport, RepoError> {
         let pct = sample_pct.clamp(1, 100);
         let chunk_key = self.master_key.derive_subkey(BlobKind::Chunk);
         let mut report = VerifyReport {
@@ -2183,13 +2381,41 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
             .filter(|(cid, _)| live_chunks.contains(cid))
             .collect();
         report.chunks_total = index.len();
-        // Evenly spread sample of exactly `pct` percent (rounded up).
-        let selected: Vec<_> = index
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| (*i as u64 * u64::from(pct)) % 100 < u64::from(pct))
-            .map(|(_, c)| c)
-            .collect();
+        let target_count = if pct == 100 {
+            index.len()
+        } else {
+            ((index.len() as u64 * u64::from(pct)).div_ceil(100)) as usize
+        };
+        let mut selected: Vec<_> = Vec::with_capacity(target_count);
+        if !priority_chunks.is_empty() && pct < 100 {
+            let prio: BTreeSet<[u8; 32]> = priority_chunks.iter().copied().collect();
+            let mut rest = Vec::new();
+            for item in index {
+                if prio.contains(&item.0) && selected.len() < target_count {
+                    selected.push(item);
+                } else {
+                    rest.push(item);
+                }
+            }
+            let remaining = target_count.saturating_sub(selected.len());
+            if remaining > 0 && !rest.is_empty() {
+                let step = rest.len();
+                for (i, item) in rest.into_iter().enumerate() {
+                    if (i * remaining) % step < remaining {
+                        selected.push(item);
+                    }
+                }
+            }
+        } else {
+            // Evenly spread sample of exactly `pct` percent (rounded up).
+            selected.extend(
+                index
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| (*i as u64 * u64::from(pct)) % 100 < u64::from(pct))
+                    .map(|(_, c)| c),
+            );
+        }
         let selected_total = selected.len() as u64;
 
         for (n, (cid, loc)) in selected.into_iter().enumerate() {
@@ -2614,6 +2840,7 @@ mod tests {
         let opts = BackupOptions {
             one_file_system: true,
             excludes: vec![".cache".to_string()],
+            ..BackupOptions::default()
         };
         let sum = repo.backup_dir_with_options(&src, &opts).expect("backup");
         repo.restore_with_options(&sum.snapshot_id[0..8], &dst, true)

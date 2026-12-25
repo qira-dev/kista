@@ -66,6 +66,7 @@ fn scan_matches_backup_and_progress_reaches_total() {
     let opts = BackupOptions {
         one_file_system: true,
         excludes: vec!["skip".to_string()],
+        ..BackupOptions::default()
     };
 
     let scan = scan_tree(&src.0, &opts).unwrap();

@@ -254,6 +254,26 @@ pub fn backup(v: &View<'_>, frame: &mut Frame, area: Rect) {
         lines.push(Line::from(vec![Span::raw(" "), v.bold("Backup")]));
         lines.push(Line::default());
         lines.push(v.field("source", truncate_middle(&source, width, v.sym)));
+        if let Some(local) = crate::repo::parse_repo_uri(&v.state.repo_spec)
+            .ok()
+            .and_then(|p| match p {
+                crate::repo::ParsedRepoUri::Local(path) => Some(path),
+                _ => None,
+            })
+        {
+            if let Some(sc) = crate::repo::check_local_free_space(&local, 0, None) {
+                let status = if sc.sufficient { "ok" } else { "LOW" };
+                lines.push(v.field(
+                    "free space",
+                    format!(
+                        "{} free {} {} buffer ({status})",
+                        format_bytes_iec(sc.available_bytes),
+                        v.sym.dot,
+                        format_bytes_iec(sc.buffer_bytes),
+                    ),
+                ));
+            }
+        }
         lines.push(Line::default());
         if typing {
             lines.push(Line::from(
@@ -266,7 +286,7 @@ pub fn backup(v: &View<'_>, frame: &mut Frame, area: Rect) {
             )));
             lines.push(Line::default());
             lines.push(Line::from(v.muted(
-                "   e changes the folder. For excludes or hooks, use kista backup.",
+                "   e changes the folder. kista.toml excludes & presets apply automatically.",
             )));
         }
     }
