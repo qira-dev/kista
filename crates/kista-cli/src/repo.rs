@@ -716,7 +716,7 @@ pub(crate) fn locked_by(holder: Option<LockHolder>) -> Fail {
         "The repository is locked by another process",
     )
     .hint(format!("{who} Wait for it to finish, then run this again."));
-    fail.holder = holder;
+    fail.holder = holder.map(Box::new);
     fail
 }
 

@@ -45,7 +45,7 @@ pub struct Fail {
     pub message: String,
     pub hint: Option<String>,
     /// Who holds the lock, when `code` is "locked".
-    pub holder: Option<LockHolder>,
+    pub holder: Option<Box<LockHolder>>,
 }
 
 impl Fail {

@@ -128,7 +128,7 @@ pub(crate) fn spawn(ctx: Arc<WorkerCtx>, action: Action) -> JoinHandle<()> {
                 message: clean(&fail.message),
                 hint: fail.hint.clone(),
                 code: fail.code,
-                holder: fail.holder.clone().or(holder),
+                holder: fail.holder.as_deref().cloned().or(holder),
             }));
         };
         match catch_unwind(AssertUnwindSafe(|| run(&ctx, &action))) {
