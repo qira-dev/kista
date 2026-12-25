@@ -273,7 +273,13 @@ pub fn scan_tree(source: &Path, opts: &BackupOptions) -> Result<ScanSummary, Rep
         if opts.exclude_caches && !rel_segs.is_empty() && is_valid_cachedir_tag(&dir) {
             let label = String::from_utf8_lossy(&segments_to_rel_bytes(&rel_segs)).into_owned();
             out.cachedir_tags.push(label);
-            tally_excluded_dir(&dir, "CACHEDIR.TAG", root_dev, opts.one_file_system, &mut out);
+            tally_excluded_dir(
+                &dir,
+                "CACHEDIR.TAG",
+                root_dev,
+                opts.one_file_system,
+                &mut out,
+            );
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {

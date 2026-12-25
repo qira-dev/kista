@@ -445,7 +445,10 @@ fn run(ctx: &mut Ctx, command: Commands) -> CmdResult {
             let (effective_post_hook, post_hook_from_config) = if !post_hook.is_empty() {
                 (post_hook, false)
             } else if let Some(ref cfg) = ctx.cfg {
-                (cfg.post_backup_hook.clone(), !cfg.post_backup_hook.is_empty())
+                (
+                    cfg.post_backup_hook.clone(),
+                    !cfg.post_backup_hook.is_empty(),
+                )
             } else {
                 (Vec::new(), false)
             };

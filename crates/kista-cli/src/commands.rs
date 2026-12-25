@@ -427,15 +427,15 @@ impl Ctx {
             repository.estimate_new_bytes(&args.source, &args.opts)?
         } else {
             if !self.ui.json {
-                self.ui.note(
-                    "Remote backend: skipping local statvfs free-space check.",
-                );
+                self.ui
+                    .note("Remote backend: skipping local statvfs free-space check.");
             }
             let scan = scan_tree(&args.source, &args.opts)?;
             (scan, 0)
         };
         if let Some(ref repo_path) = local {
-            match repo::check_local_free_space(repo_path, estimated_new_bytes, args.min_free_bytes) {
+            match repo::check_local_free_space(repo_path, estimated_new_bytes, args.min_free_bytes)
+            {
                 Some(sc) if !sc.sufficient && !args.force => {
                     let short = sc.required_bytes.saturating_sub(sc.available_bytes);
                     return Err(Fail::new(
@@ -476,8 +476,11 @@ impl Ctx {
         if let Some(sample_pct) = args.verify_sample {
             let lost = lock.as_ref().map(LockGuard::lost).unwrap_or_default();
             let progress = self.ui.progress(None, lost);
-            let rep =
-                repository.verify_observed_prioritized(sample_pct, &sum.new_chunk_ids, &progress)?;
+            let rep = repository.verify_observed_prioritized(
+                sample_pct,
+                &sum.new_chunk_ids,
+                &progress,
+            )?;
             if !rep.ok {
                 verify_failed = true;
                 self.ui.fail(

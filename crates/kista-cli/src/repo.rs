@@ -1235,8 +1235,9 @@ hook_timeout_secs = 20
 "#,
         )
         .expect("full v5.5 config");
-        let opts = build_backup_options(Some(&full), true, &["extra".into()], &[], &[], false, false)
-            .expect("build opts");
+        let opts =
+            build_backup_options(Some(&full), true, &["extra".into()], &[], &[], false, false)
+                .expect("build opts");
         assert!(opts.exclude_caches);
         assert!(opts.sync_on_commit);
         assert!(opts.excludes.iter().any(|e| e == "target/"));
