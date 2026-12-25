@@ -16,3 +16,28 @@ packfile_size_mib = 32
 # Hold the repository advisory flock while `--post-hook` runs (recommended: false).
 # Only set to true if your post-backup hook explicitly opens the same repo.
 release_lock_before_hook = false
+
+# Persistent .gitignore-style relative excludes (union with presets and CLI --exclude).
+# excludes = ["*.tmp", "build/"]
+# includes = ["keep.tmp"]
+
+# Skip directories containing a valid 43-byte CACHEDIR.TAG magic signature.
+# exclude_caches = true
+
+# Opt-in regenerable build/cache/OS-junk presets:
+# rust, node, python, go, java, os-junk
+# exclude_presets = ["rust", "node"]
+
+# Override default destination free-space safety buffer (default: 1% clamped to 512 MiB - 5 GiB).
+# min_free = "2GiB"
+
+# Optional post-backup sampled integrity verification percentage (1..=100, new chunks first).
+# verify_sample = 10
+
+# Targeted POSIX fsync/fdatasync durability flush after writing (default: true).
+# sync = true
+
+# Optional argv-only post-backup hook (NO shell interpolation).
+# Config file must be owned by current user and not group/world-writable (mode & 0o022 == 0).
+# post_backup_hook = ["/usr/local/bin/my-hook.sh"]
+# hook_timeout_secs = 30

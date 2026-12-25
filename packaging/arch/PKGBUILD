@@ -1,6 +1,6 @@
 # Maintainer: qira-dev <https://github.com/qira-dev/kista>
 pkgname=kista-bin
-pkgver=4.4.0
+pkgver=5.5.0
 pkgrel=1
 pkgdesc="Content-addressed, end-to-end encrypted backup CLI for Linux written in Rust"
 arch=('x86_64')

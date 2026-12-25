@@ -11,7 +11,7 @@ RUN cargo build -p kista-cli --release --locked \
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates openssh-client
 
-ARG VERSION=4.4.0
+ARG VERSION=5.5.0
 LABEL org.opencontainers.image.title="kista" \
       org.opencontainers.image.description="Content-addressed, end-to-end encrypted backup CLI for Linux written in Rust" \
       org.opencontainers.image.source="https://github.com/qira-dev/kista" \

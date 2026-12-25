@@ -2,6 +2,20 @@
 
 All notable changes to `kista` are documented in this file.
 
+## [5.5.0] - 2026-12-25
+
+### Added
+- **Pre-backup free-space check (`plan`, `backup`, TUI `2 Backup`):** Uses `rustix::fs::statvfs` (`f_bavail` respecting ext4 root reserve) with dedup-aware `estimate_new_bytes`, default safety buffer **`1%` clamped to `[512 MiB, 5 GiB]`**, `--min-free` / `min_free`, `--force` (`--ignore-space`), and dedicated exit code **`EXIT_NO_SPACE = 7`**. Remote/unsupported filesystems skip with a clear informational notice.
+- **Persistent excludes, presets & `CACHEDIR.TAG`:** Added backwards-compatible `kista.toml` fields (`excludes`, `includes`, `exclude_presets`, `exclude_caches`), `.gitignore`-style relative glob matching with `!pattern` negation and `--include` overrides, strict **43-byte `CACHEDIR.TAG` magic signature** validation (spoofed files are never skipped), opt-in presets (`rust`, `node`, `python`, `go`, `java`, `os-junk`), and detailed `plan` / `--dry-run` rule breakdowns.
+- **Post-backup durability & prioritized verify:** Default-on targeted POSIX `fsync`/`fdatasync` (`--no-sync` override), plus optional `--verify-sample <1..=100>` (and `verify_sample` in `kista.toml`) checking newly written chunks first; keeps snapshot intact on failure and exits `EXIT_VERIFY_FAIL = 5`.
+- **Guarded `post_backup_hook`:** Direct `argv`-only execution (zero `/bin/sh -c`), `kista.toml` ownership and `mode & 0o022 == 0` guard, non-secret env metadata only, timeout isolation, and dedicated exit code **`EXIT_HOOK_FAIL = 8`**.
+- **Dedicated `3 Restore` TUI tab:** Full 6-tab interface (`1 Snapshots · 2 Backup · 3 Restore · 4 Verify · 5 Prune · 6 Doctor`), live free-space/buffer indicator on `2 Backup`, and automatic application of `kista.toml` excludes/presets.
+- **`contrib/` removable-drive templates:** Optional, zero-daemon example script (`contrib/kista-usb-backup.sh`), `systemd` user unit (`contrib/kista-usb-watch.service`), and setup guide (`contrib/README.md`).
+
+### Fixed
+- Skipped adding valid `CACHEDIR.TAG` directory entries themselves to snapshot manifests so restores never create empty cache shells.
+- Fixed snapshot `chunks` truncation wrapping in the TUI.
+
 ## [4.4.0] - 2026-12-25
 
 ### Added

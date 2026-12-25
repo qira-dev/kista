@@ -7,14 +7,14 @@
 *FastCDC chunking, BLAKE3 content addressing, zstd compression, and XChaCha20-Poly1305 authenticated encryption with full Linux POSIX fidelity, crash-safe incremental snapshots, and pluggable storage backends (`local`, `S3`, `SFTP`, `WebDAV`)—single static Rust binary, no background daemon, no telemetry.*
 
 [![CI](https://github.com/qira-dev/kista/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/kista/actions/workflows/ci.yml)
-[![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v4.4.0)
+[![Release Packages](https://github.com/qira-dev/kista/actions/workflows/release.yml/badge.svg)](https://github.com/qira-dev/kista/releases/tag/v5.5.0)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust MSRV](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](Cargo.toml)
 [![Backends](https://img.shields.io/badge/Backends-Local_%7C_S3_%7C_SFTP_%7C_WebDAV-teal.svg)](#remote-backends--kistatoml)
 [![Crypto](https://img.shields.io/badge/Crypto-XChaCha20--Poly1305_%7C_Argon2id_%7C_BLAKE3-informational.svg)](#security--integrity-guarantees)
-[![Output](https://img.shields.io/badge/Output-JSON_%7C_Exit_Codes_0--6-purple.svg)](#exit-code-matrix)
+[![Output](https://img.shields.io/badge/Output-JSON_%7C_Exit_Codes_0--8-purple.svg)](#exit-code-matrix)
 
-[**Architecture**](#system-architecture) · [**Security Model**](#security--integrity-guarantees) · [**Benchmarks**](#measured-m5-dogfood-performance) · [**Install**](#install) · [**Quickstart**](#quickstart) · [**CLI Reference (15 Commands)**](#cli-command-reference) · [**Backends & Config**](#remote-backends--kistatoml) · [**Workspace**](#workspace-architecture) · [**Docs**](#documentation)
+[**Architecture**](#system-architecture) · [**Security Model**](#security--integrity-guarantees) · [**Benchmarks**](#measured-m5-dogfood-performance) · [**Install**](#install) · [**Quickstart**](#quickstart) · [**CLI Reference (18 Commands)**](#cli-command-reference) · [**Backends & Config**](#remote-backends--kistatoml) · [**Workspace**](#workspace-architecture) · [**Docs**](#documentation)
 
 </div>
 
@@ -128,36 +128,36 @@ Unstripped `glibc` `M5` dogfood build (`3.6 MB`, `--features backend-webdav,serv
 | **Full verify (`--sample 100`)** | Full repository | **1.44 s** | Read-only (`BLAKE3` + AEAD) | `~260 MiB` |
 | **Cold-DR restore** | Zero cache, passphrase only (`16` files) | **13.15 s** | Byte-for-byte clean + orphan `.tmp` resilient | `~260 MiB` |
 
-*Prebuilt `v4.4.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.41 MB` (`2.30 MiB`) `.tar.gz`, `2.03 MB` (`1.93 MiB`) `.deb`, `2.41 MB` (`2.30 MiB`) `.rpm`.*
+*Prebuilt `v5.5.0` stripped static `musl` release archive (`--features backend-webdav,serve-append`): `2.85 MB` (`2.72 MiB`) `.tar.gz`, `2.36 MB` (`2.25 MiB`) `.deb`, `2.84 MB` (`2.71 MiB`) `.rpm`.*
 
 ---
 
 ## Install
 
-### Prebuilt Release Packages (`v4.4.0` — SHA-256 Verified)
+### Prebuilt Release Packages (`v5.5.0` — SHA-256 Verified)
 
-Download assets from [GitHub Releases](https://github.com/qira-dev/kista/releases/tag/v4.4.0) (built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on every `v*` tag):
+Download assets from [GitHub Releases](https://github.com/qira-dev/kista/releases/tag/v5.5.0) (built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on every `v*` tag):
 
 ```bash
 # Ubuntu / Debian (.deb)
-sudo apt install ./kista_4.4.0_amd64.deb
+sudo apt install ./kista_5.5.0_amd64.deb
 
 # Fedora / AlmaLinux / RHEL (.rpm)
-sudo dnf install ./kista-4.4.0-1.x86_64.rpm
+sudo dnf install ./kista-5.5.0-1.x86_64.rpm
 
 # Arch Linux (PKGBUILD)
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v4.4.0/PKGBUILD
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v5.5.0/PKGBUILD
 makepkg -si
 
 # Portable static archive (x86_64-unknown-linux-musl — any Linux distro)
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v4.4.0/kista-v4.4.0-x86_64-unknown-linux-musl.tar.gz
-curl -fsSLO https://github.com/qira-dev/kista/releases/download/v4.4.0/SHA256SUMS
-grep " kista-v4.4.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
-tar -xzf kista-v4.4.0-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 0755 kista-v4.4.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v5.5.0/kista-v5.5.0-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/qira-dev/kista/releases/download/v5.5.0/SHA256SUMS
+grep " kista-v5.5.0-x86_64-unknown-linux-musl.tar.gz$" SHA256SUMS | sha256sum -c -
+tar -xzf kista-v5.5.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 kista-v5.5.0-x86_64-unknown-linux-musl/kista /usr/local/bin/kista
 
 # Container image (GHCR — includes ca-certificates & openssh-client)
-docker run --rm ghcr.io/qira-dev/kista:v4.4.0 --version
+docker run --rm ghcr.io/qira-dev/kista:v5.5.0 --version
 ```
 
 Verified installer script (installs `kista` + shell completions into `~/.local` after checking `SHA256SUMS`):
@@ -207,14 +207,14 @@ kista restore --repo /path/to/repo --password-file ~/.config/kista/passphrase --
 
 ## CLI Command Reference
 
-All **17 subcommands** (`15` in default build, `16` in prebuilt release packages with `serve`, `17` with `--all-features`; global flags: `--repo`, `--password-file <PATH>`, `--recovery-key-file <PATH>`, `--config <PATH>`, `--json`, `--color <auto|always|never>`, `--theme <ansi|dark|light>`):
+All **18 subcommands** (`16` in default build, `17` in prebuilt release packages with `serve`, `18` with `--all-features`; global flags: `--repo`, `--password-file <PATH>`, `--recovery-key-file <PATH>`, `--config <PATH>`, `--json`, `--color <auto|always|never>`, `--theme <ansi|dark|light>`):
 
 | Subcommand | Purpose | Key Flags |
 | :--- | :--- | :--- |
 | `init` | Initialize a new encrypted repository (prints one-time 64-hex recovery key) | `--repo <PATH\|URI>` |
 | `config-check` | Strictly validate a `kista.toml` configuration file (`deny_unknown_fields`) | `--config <PATH>` |
-| `plan` | Dry-run source scan reporting file count and logical bytes | `--source <PATH>` |
-| `backup` | Incremental encrypted backup with optional direct `execve` hooks | `--repo`, `--source`, `--one-file-system`, `--cross-file-systems`, `--exclude`, `--pre-hook`, `--post-hook`, `--hook-timeout-secs`, `--release-lock-before-hook` |
+| `plan` | Dry-run source scan reporting files, excludes, `CACHEDIR.TAG`, and destination space | `--source`, `--exclude`, `--include`, `--exclude-caches`, `--exclude-preset`, `--min-free`, `--cross-file-systems` |
+| `backup` | Incremental encrypted backup with space guard, optional verify, and direct `execve` hooks | `--repo`, `--source`, `--exclude`, `--include`, `--exclude-caches`, `--exclude-preset`, `--min-free`, `--force`, `--no-sync`, `--verify-sample`, `--dry-run`, `--pre-hook`, `--post-hook`, `--hook-timeout-secs`, `--release-lock-before-hook` |
 | `snapshots` | List committed snapshots with timestamps, sizes, and warning counts | `--repo` |
 | `ls` | List the files inside a snapshot | `--repo`, `--snapshot`, `[PATH]` |
 | `restore` | Symlink-safe restore into an **empty or new** directory | `--repo`, `--snapshot`, `--target`, `--allow-lossy-metadata`, `--strict-metadata` |
@@ -225,6 +225,7 @@ All **17 subcommands** (`15` in default build, `16` in prebuilt release packages
 | `unlock` | Safely remove stale local advisory lock files (probes `flock` + inode) | `--repo`, `--stale`, `--yes` |
 | `doctor` | Inspect repository config presence and object counts | `--repo` |
 | `status` | Show repository pack/index/snapshot summary | `--repo` |
+| `passwd` | Change repository passphrase without rewriting backup data | `--repo`, `--new-password-file` |
 | `mount` | Read-only FUSE snapshot browser (`--features mount`) | `--repo`, `--snapshot`, `--mountpoint` |
 | `serve` | Append-only HTTP repository server (`--features serve-append`) | `--repo`, `--bind`, `--token-env`, `--print-systemd-unit` |
 | `version` | Print binary version, repo format version, and JSON schema version | `--json` |
@@ -232,7 +233,7 @@ All **17 subcommands** (`15` in default build, `16` in prebuilt release packages
 ### Full-screen interface
 
 `kista --repo <REPO> [--source <DIR>]` with no command opens it (needs a terminal, at least 80×24).
-Tabs: Snapshots, Backup, Verify, Prune, Doctor. Press `?` for the keys.
+Tabs: **1 Snapshots**, **2 Backup** (live free-space & buffer indicator; applies `kista.toml` excludes/presets), **3 Restore**, **4 Verify**, **5 Prune**, **6 Doctor**. Press `?` for the keys.
 
 ### Destructive commands
 
@@ -255,6 +256,8 @@ Six roles and three themes (`ansi` is the default and uses your terminal's palet
 | `4` | Repository lock is held by another process (`EXIT_LOCK_BUSY`) |
 | `5` | Integrity verification failure (`EXIT_VERIFY_FAIL`) |
 | `6` | Authentication / passphrase / permissions error (`EXIT_AUTH_FAIL`) |
+| `7` | Insufficient free space on destination (`EXIT_NO_SPACE`) |
+| `8` | Post-backup hook failed (snapshot remains intact) (`EXIT_HOOK_FAIL`) |
 
 ---
 
@@ -274,6 +277,13 @@ version = 1
 repo = "s3://my-backup-bucket/prod-host1"
 packfile_size_mib = 32
 release_lock_before_hook = false
+exclude_caches = true
+exclude_presets = ["rust", "node"]
+min_free = "2GiB"
+verify_sample = 10
+sync = true
+post_backup_hook = ["/usr/local/bin/notify.sh"]
+hook_timeout_secs = 30
 
 [s3]
 endpoint = "https://s3.us-east-1.amazonaws.com"
@@ -297,6 +307,10 @@ kista/
 │   ├── kista.bash                 # Bash completions (synced with CLI flags)
 │   ├── kista.zsh                  # Zsh completions
 │   └── kista.fish                 # Fish completions
+├── contrib/
+│   ├── kista-usb-backup.sh        # Generic UUID-matched, flock-guarded USB backup wrapper
+│   ├── kista-usb-watch.service    # Example systemd --user oneshot unit template
+│   └── README.md                  # Optional removable-drive template docs
 ├── packaging/
 │   ├── arch/PKGBUILD              # Arch Linux kista-bin package recipe
 │   └── install.sh                 # SHA-256 verified installer script
