@@ -192,7 +192,7 @@ jobs:
           echo "ver=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Download static musl binary artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: kista-musl-bin
           path: bin
