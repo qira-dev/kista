@@ -4,7 +4,7 @@ FROM rust:1.85-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
-RUN cargo build -p kista-cli --release --locked \
+RUN cargo build -p kista --release --locked \
       --features backend-webdav,serve-append && \
     strip target/release/kista
 

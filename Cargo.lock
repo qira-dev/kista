@@ -747,27 +747,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kista-backend"
-version = "5.5.1"
-dependencies = [
- "httpdate",
- "rustix 1.1.7",
- "thiserror",
- "ureq",
-]
-
-[[package]]
-name = "kista-chunker"
-version = "5.5.1"
-dependencies = [
- "blake3",
- "fastcdc",
- "thiserror",
- "zstd",
-]
-
-[[package]]
-name = "kista-cli"
+name = "kista"
 version = "5.5.1"
 dependencies = [
  "clap",
@@ -786,6 +766,26 @@ dependencies = [
  "toml",
  "unicode-width 0.2.0",
  "zeroize",
+]
+
+[[package]]
+name = "kista-backend"
+version = "5.5.1"
+dependencies = [
+ "httpdate",
+ "rustix 1.1.7",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
+name = "kista-chunker"
+version = "5.5.1"
+dependencies = [
+ "blake3",
+ "fastcdc",
+ "thiserror",
+ "zstd",
 ]
 
 [[package]]

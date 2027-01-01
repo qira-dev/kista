@@ -48,7 +48,7 @@ jobs:
 
       - name: Build static musl release binary
         run: |
-          cargo build -p kista-cli --release --locked \
+          cargo build -p kista --release --locked \
             --target x86_64-unknown-linux-musl \
             --features backend-webdav,serve-append
           strip target/x86_64-unknown-linux-musl/release/kista

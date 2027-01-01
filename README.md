@@ -172,13 +172,13 @@ Shell completions (`bash`, `zsh`, `fish`) are bundled in `.deb`, `.rpm`, `PKGBUI
 
 ```bash
 # Core local + S3 (rustls/SigV4) + SFTP binary (zero libfuse3-dev needed)
-cargo build -p kista-cli --release --locked
+cargo build -p kista --release --locked
 
 # Optional independent modules (enable only what you need)
-cargo build -p kista-cli --release --locked --features backend-webdav
-cargo build -p kista-cli --release --locked --features serve-append
-cargo build -p kista-cli --release --locked --features mount          # requires libfuse3-dev
-cargo build -p kista-cli --release --locked --all-features           # requires libfuse3-dev
+cargo build -p kista --release --locked --features backend-webdav
+cargo build -p kista --release --locked --features serve-append
+cargo build -p kista --release --locked --features mount          # requires libfuse3-dev
+cargo build -p kista --release --locked --all-features           # requires libfuse3-dev
 ```
 
 ---
