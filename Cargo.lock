@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "kista-backend"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "httpdate",
  "rustix 1.1.7",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "kista-chunker"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "kista-cli"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "clap",
  "crossterm",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "kista-crypto"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "kista-meta"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "rustix 1.1.7",
  "thiserror",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "kista-mount"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "fuser",
  "kista-backend",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "kista-repo"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "ciborium",
  "hex",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "kista-serve"
-version = "5.5.0"
+version = "5.5.1"
 dependencies = [
  "kista-backend",
  "thiserror",

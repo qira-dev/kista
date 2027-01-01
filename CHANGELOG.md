@@ -2,6 +2,14 @@
 
 All notable changes to `kista` are documented in this file.
 
+## [5.5.1] - 2027-01-01
+
+### Fixed
+- **Unix root-to-owner inheritance (`LocalBackend` & local flock):** When running elevated (`euid == 0`, e.g. `sudo kista backup --source /`) against an existing non-root-owned repository, newly created directories, atomic temp files (`fchown` before rename, zero-TOCTOU, zero `unsafe`), and `locks/local.flock` now inherit the repository root's `(uid, gid)` instead of leaving `root:root 0600` files that break subsequent non-root TUI/CLI commands.
+- **Eliminated silent redundant full-disk double-chunking on repeat backups:** `kista backup` now checks destination free space against the fast metadata `scan_tree` first, skipping the full-disk dedup estimation pass whenever raw space is already sufficient or `--force` is set. When space is tight, `estimate_new_bytes_observed` reports live progress (`Phase::Estimate` / `Estimating`) and honours cancellation instead of appearing frozen after passphrase entry.
+- **Accurate error codes & actionable hints:** `BackendError::NoSpace` now maps to `EXIT_NO_SPACE (7)` (instead of `EXIT_FATAL`), and `BackendError::PermissionDenied` includes an actionable ownership-repair hint.
+- **Hardened `contrib/` USB templates:** `contrib/kista-usb-watch.service` now launches `kista-usb-backup.sh` inside a terminal emulator (instead of headless `Type=oneshot` without a TTY), and `contrib/kista-usb-backup.sh` adds TTY/dependency checks plus optional `KISTA_USE_SUDO=1` single-session ownership preservation.
+
 ## [5.5.0] - 2026-12-25
 
 ### Added
