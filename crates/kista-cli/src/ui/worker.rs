@@ -90,7 +90,7 @@ impl Observer for Forward<'_> {
             let index = match u.phase {
                 Phase::Pack | Phase::Chunks => 1,
                 Phase::Commit => 2,
-                Phase::Restore | Phase::Packs => 0,
+                Phase::Estimate | Phase::Restore | Phase::Packs => 0,
             };
             self.ctx.send(Event::Phase(index));
         }

@@ -869,9 +869,16 @@ pub(crate) fn lock_repo(
 }
 
 fn lock_local(repo: &Path, exclusive: bool) -> Result<LockGuard, Fail> {
-    let taken = fs::create_dir_all(repo.join("locks"))
+    let locks_dir = repo.join("locks");
+    let flock_file = lock_path(repo);
+    let taken = fs::create_dir_all(&locks_dir)
         .map_err(MetaError::from)
-        .and_then(|()| acquire_repo_lock(&lock_path(repo), exclusive));
+        .and_then(|()| {
+            LocalBackend::inherit_owner_for_repo(repo, &locks_dir);
+            let lock = acquire_repo_lock(&flock_file, exclusive)?;
+            LocalBackend::inherit_owner_for_repo(repo, &flock_file);
+            Ok(lock)
+        });
     match taken {
         Ok(lock) => Ok(LockGuard::Local(lock)),
         Err(MetaError::LockBusy) => Err(locked_by(lock_holder(repo))),

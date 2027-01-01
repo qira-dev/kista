@@ -155,6 +155,68 @@ impl LocalBackend {
         &self.root
     }
 
+    /// When running as root on Unix (e.g. `sudo kista backup --source /`) against an existing
+    /// non-root-owned repository, return the repository root's `(uid, gid)` so newly created
+    /// packs, indexes, snapshots, and lock files never become `root:root 0600` and lock out
+    /// subsequent non-root `kista` invocations.
+    #[cfg(unix)]
+    fn inherited_owner(&self) -> Option<(rustix::fs::Uid, rustix::fs::Gid)> {
+        Self::repo_inherited_owner(&self.root)
+    }
+
+    #[cfg(unix)]
+    fn repo_inherited_owner(repo_root: &Path) -> Option<(rustix::fs::Uid, rustix::fs::Gid)> {
+        use std::os::unix::fs::MetadataExt;
+        if !rustix::process::geteuid().is_root() {
+            return None;
+        }
+        let meta = fs::metadata(repo_root).ok()?;
+        let uid = meta.uid();
+        if uid == 0 {
+            return None;
+        }
+        Some((
+            rustix::fs::Uid::from_raw(uid),
+            rustix::fs::Gid::from_raw(meta.gid()),
+        ))
+    }
+
+    /// Best-effort ownership inheritance for a path under `repo_root` when running as root
+    /// against an existing non-root-owned repository. No-op for non-root callers, root-owned
+    /// repositories, or non-POSIX filesystems.
+    pub fn inherit_owner_for_repo(repo_root: &Path, target: &Path) {
+        #[cfg(unix)]
+        {
+            if let Some((uid, gid)) = Self::repo_inherited_owner(repo_root) {
+                let _ = rustix::fs::chown(target, Some(uid), Some(gid));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (repo_root, target);
+        }
+    }
+
+    #[cfg(unix)]
+    fn inherit_dir_chain(&self, dir: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, gid)) = self.inherited_owner() else {
+            return;
+        };
+        let mut cur = dir;
+        while cur != self.root && cur.starts_with(&self.root) {
+            if let Ok(meta) = fs::metadata(cur) {
+                if meta.uid() == 0 {
+                    let _ = rustix::fs::chown(cur, Some(uid), Some(gid));
+                }
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+
     /// Ensure repository root exists with strict `0700` permissions on Unix.
     pub fn ensure_root(&self) -> Result<(), BackendError> {
         fs::create_dir_all(&self.root)
@@ -188,6 +250,8 @@ impl StorageBackend for LocalBackend {
             BackendError::InvalidKey(key.to_string(), "missing parent dir".to_string())
         })?;
         fs::create_dir_all(parent).map_err(|e| map_io_err(&parent.display().to_string(), e))?;
+        #[cfg(unix)]
+        self.inherit_dir_chain(parent);
 
         let tmp_name = format!(
             ".{}.{:x}.tmp",
@@ -204,6 +268,10 @@ impl StorageBackend for LocalBackend {
         let mut file = opts
             .open(&tmp_path)
             .map_err(|e| map_io_err(&tmp_path.display().to_string(), e))?;
+        #[cfg(unix)]
+        if let Some((uid, gid)) = self.inherited_owner() {
+            let _ = rustix::fs::fchown(&file, Some(uid), Some(gid));
+        }
         file.write_all(data)
             .map_err(|e| map_io_err(&tmp_path.display().to_string(), e))?;
         file.sync_all()

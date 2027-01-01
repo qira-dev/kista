@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use kista_backend::BackendError;
 use kista_repo::{Observer, Phase, RepoError, Update};
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -100,6 +101,14 @@ impl From<RepoError> for Fail {
                 (EXIT_FATAL, Some("Run kista snapshots to list IDs."))
             }
             RepoError::UnsafeReclaim(_) => (EXIT_FATAL, Some("Nothing was deleted.")),
+            RepoError::Backend(BackendError::PermissionDenied(_)) => (
+                EXIT_FATAL,
+                Some("Check repository file ownership/permissions (if a prior backup ran with sudo, run: sudo chown -R \"$(id -un):$(id -gn)\" <repo>)."),
+            ),
+            RepoError::Backend(BackendError::NoSpace(_)) => (
+                EXIT_NO_SPACE,
+                Some("Free space on the destination or adjust excludes, then retry."),
+            ),
             _ => (EXIT_FATAL, None),
         };
         Self {
@@ -219,6 +228,7 @@ impl Ui {
 
 pub fn phase_label(phase: Phase) -> &'static str {
     match phase {
+        Phase::Estimate => "Estimating",
         Phase::Pack => "Packing",
         Phase::Commit => "Saving snapshot",
         Phase::Restore => "Restoring",

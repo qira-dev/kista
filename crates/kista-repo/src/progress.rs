@@ -7,6 +7,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    /// Backup: preflight dedup-aware space estimation. `done` is in logical bytes.
+    Estimate,
     /// Backup: reading, chunking and packing files. `done` is in logical bytes.
     Pack,
     /// Backup: writing the final index and the snapshot manifest.

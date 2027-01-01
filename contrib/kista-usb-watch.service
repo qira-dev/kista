@@ -1,6 +1,8 @@
-# Example systemd user service for kista-usb-backup.sh.
+# Example systemd user service for launching kista-usb-backup.sh inside a desktop terminal.
 # Copy to ~/.config/systemd/user/kista-usb-backup.service and customize Environment= lines.
 # NOTE: kista itself ships zero resident background daemons.
+# kista-usb-backup.sh is interactive (requires a TTY for y/N confirmation & passphrase),
+# so ExecStart launches it inside your terminal emulator (e.g. x-terminal-emulator or ptyxis).
 
 [Unit]
 Description=Interactive kista USB Backup Prompt
@@ -12,7 +14,8 @@ Environment=KISTA_DISK_UUID=REPLACE-WITH-YOUR-DISK-UUID
 Environment=KISTA_BACKUP_SOURCE=%h
 Environment=KISTA_REPO_SUBDIR=kista-repo
 Environment=KISTA_VERIFY_SAMPLE=10
-ExecStart=%h/.local/bin/kista-usb-backup.sh
+Environment=KISTA_USE_SUDO=0
+ExecStart=/usr/bin/x-terminal-emulator -e %h/.local/bin/kista-usb-backup.sh
 
 [Install]
 WantedBy=default.target

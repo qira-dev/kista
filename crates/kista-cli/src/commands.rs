@@ -422,42 +422,65 @@ impl Ctx {
         check_source(&args.source)?;
         let repository = credential.open(&backend)?;
 
-        // Pre-backup destination free-space check (dedup-aware estimate + clamped safety buffer).
-        let (preflight_scan, estimated_new_bytes) = if local.is_some() {
-            repository.estimate_new_bytes(&args.source, &args.opts)?
-        } else {
-            if !self.ui.json {
-                self.ui
-                    .note("Remote backend: skipping local statvfs free-space check.");
-            }
-            let scan = scan_tree(&args.source, &args.opts)?;
-            (scan, 0)
-        };
+        // Pre-backup destination free-space check:
+        // 1. Fast metadata-only scan_tree first.
+        // 2. If local space is already sufficient for the raw logical size (or --force is set),
+        //    skip the expensive full-disk dedup estimation pass completely.
+        // 3. Only when space is tight on a local destination, run an observed (progress-reporting,
+        //    cancellable) dedup-aware estimate before deciding whether to abort.
+        let preflight_scan = scan_tree(&args.source, &args.opts)?;
         if let Some(ref repo_path) = local {
-            match repo::check_local_free_space(repo_path, estimated_new_bytes, args.min_free_bytes)
-            {
-                Some(sc) if !sc.sufficient && !args.force => {
-                    let short = sc.required_bytes.saturating_sub(sc.available_bytes);
-                    return Err(Fail::new(
-                        EXIT_NO_SPACE,
-                        format!(
-                            "Not enough free space on destination: {} free, {} needed ({} est. new + {} safety buffer; {} short)",
-                            format_bytes_iec(sc.available_bytes),
-                            format_bytes_iec(sc.required_bytes),
-                            format_bytes_iec(sc.estimated_new_bytes),
-                            format_bytes_iec(sc.buffer_bytes),
-                            format_bytes_iec(short),
-                        ),
-                    )
-                    .hint("Free space, adjust excludes/--min-free, or pass --force to override."));
+            if !args.force {
+                match repo::check_local_free_space(
+                    repo_path,
+                    preflight_scan.bytes,
+                    args.min_free_bytes,
+                ) {
+                    Some(sc) if !sc.sufficient => {
+                        let lost = lock.as_ref().map(LockGuard::lost).unwrap_or_default();
+                        let progress = self.ui.progress(Some(preflight_scan.bytes), lost);
+                        let estimated_new_bytes = repository.estimate_new_bytes_observed(
+                            &args.source,
+                            &args.opts,
+                            &preflight_scan,
+                            &progress,
+                        )?;
+                        drop(progress);
+                        if let Some(dedup_sc) = repo::check_local_free_space(
+                            repo_path,
+                            estimated_new_bytes,
+                            args.min_free_bytes,
+                        ) {
+                            if !dedup_sc.sufficient {
+                                let short = dedup_sc
+                                    .required_bytes
+                                    .saturating_sub(dedup_sc.available_bytes);
+                                return Err(Fail::new(
+                                    EXIT_NO_SPACE,
+                                    format!(
+                                        "Not enough free space on destination: {} free, {} needed ({} est. new + {} safety buffer; {} short)",
+                                        format_bytes_iec(dedup_sc.available_bytes),
+                                        format_bytes_iec(dedup_sc.required_bytes),
+                                        format_bytes_iec(dedup_sc.estimated_new_bytes),
+                                        format_bytes_iec(dedup_sc.buffer_bytes),
+                                        format_bytes_iec(short),
+                                    ),
+                                )
+                                .hint("Free space, adjust excludes/--min-free, or pass --force to override."));
+                            }
+                        }
+                    }
+                    None if !self.ui.json => {
+                        self.ui.note(
+                            "Destination filesystem does not report statvfs space; skipping space check.",
+                        );
+                    }
+                    _ => {}
                 }
-                None if !self.ui.json => {
-                    self.ui.note(
-                        "Destination filesystem does not report statvfs space; skipping space check.",
-                    );
-                }
-                _ => {}
             }
+        } else if !self.ui.json {
+            self.ui
+                .note("Remote backend: skipping local statvfs free-space check.");
         }
 
         let started = Instant::now();

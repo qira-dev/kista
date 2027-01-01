@@ -38,6 +38,7 @@ impl Drop for TempDir {
 #[derive(Default)]
 struct Recorder {
     cancel: bool,
+    last_estimate: Cell<(u64, u64)>,
     last_pack: Cell<u64>,
     last_restore: Cell<(u64, u64)>,
 }
@@ -45,6 +46,7 @@ struct Recorder {
 impl Observer for Recorder {
     fn progress(&self, u: Update<'_>) {
         match u.phase {
+            Phase::Estimate => self.last_estimate.set((u.done, u.total.unwrap_or(0))),
             Phase::Pack => self.last_pack.set(u.done),
             Phase::Restore => self.last_restore.set((u.done, u.total.unwrap_or(0))),
             _ => {}
@@ -178,4 +180,37 @@ fn relative_source_roots_are_never_grouped_together() {
         ("d".into(), snapshot("/srv/data", 4)),
     ]);
     assert_eq!(groups.len(), 3);
+}
+
+#[test]
+fn estimate_new_bytes_observed_reports_progress_and_honours_cancel() {
+    let src = TempDir::new("est-src");
+    fs::write(src.0.join("a.bin"), vec![1u8; 4096]).unwrap();
+    fs::write(src.0.join("b.bin"), vec![2u8; 4096]).unwrap();
+    let backend = MemoryBackend::new();
+    Repository::init(&backend, b"pw", fast_kdf()).unwrap();
+    let repo = Repository::open_with_passphrase(&backend, b"pw").unwrap();
+    repo.backup_dir(&src.0).unwrap();
+
+    // Add a new file so incremental estimate has both reused and new chunks.
+    fs::write(src.0.join("c.bin"), vec![3u8; 4096]).unwrap();
+    let opts = BackupOptions::default();
+    let scan = scan_tree(&src.0, &opts).unwrap();
+
+    let rec = Recorder::default();
+    let est = repo
+        .estimate_new_bytes_observed(&src.0, &opts, &scan, &rec)
+        .unwrap();
+    assert_eq!(est, 4096);
+    assert_eq!(rec.last_estimate.get(), (scan.bytes, scan.bytes));
+
+    // Cancelled observer stops immediately with RepoError::Cancelled.
+    let rec_cancel = Recorder {
+        cancel: true,
+        ..Default::default()
+    };
+    let err = repo
+        .estimate_new_bytes_observed(&src.0, &opts, &scan, &rec_cancel)
+        .unwrap_err();
+    assert!(matches!(err, RepoError::Cancelled));
 }

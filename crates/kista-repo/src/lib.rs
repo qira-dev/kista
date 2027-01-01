@@ -1424,10 +1424,22 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         opts: &BackupOptions,
     ) -> Result<(ScanSummary, u64), RepoError> {
         let scan = scan_tree(source, opts)?;
+        let new_bytes = self.estimate_new_bytes_observed(source, opts, &scan, &Silent)?;
+        Ok((scan, new_bytes))
+    }
+
+    /// Like [`Self::estimate_new_bytes`], reusing an already-computed [`ScanSummary`],
+    /// reporting progress through `obs`, and honouring cooperative cancellation.
+    pub fn estimate_new_bytes_observed(
+        &self,
+        source: &Path,
+        opts: &BackupOptions,
+        scan: &ScanSummary,
+        obs: &dyn Observer,
+    ) -> Result<u64, RepoError> {
         let existing_index = self.load_index_map()?;
         if existing_index.is_empty() {
-            let bytes = scan.bytes;
-            return Ok((scan, bytes));
+            return Ok(scan.bytes);
         }
         let chunk_cfg = ChunkConfig {
             min_size: self.config.chunk_min,
@@ -1438,8 +1450,14 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
         let mut seen_chunks: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut new_bytes = 0u64;
+        let mut reused_chunks = 0u64;
+        let mut files_done = 0u64;
+        let mut bytes_done = 0u64;
         let mut stack: Vec<(PathBuf, Vec<Vec<u8>>)> = vec![(source.to_path_buf(), Vec::new())];
         while let Some((dir, rel_segs)) = stack.pop() {
+            if obs.is_cancelled() {
+                return Err(RepoError::Cancelled);
+            }
             if is_virtual_fs(&dir) {
                 continue;
             }
@@ -1450,6 +1468,9 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                 continue;
             };
             for entry in entries.filter_map(|r| r.ok()) {
+                if obs.is_cancelled() {
+                    return Err(RepoError::Cancelled);
+                }
                 let raw_name = os_str_to_bytes(&entry.file_name());
                 if validate_entry_name(&raw_name).is_err() {
                     continue;
@@ -1481,6 +1502,7 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         if fm.nlink > 1 && !seen_inodes.insert((fm.dev, fm.ino)) {
                             continue;
                         }
+                        let file_base = bytes_done;
                         let Ok(mut f) = open_nofollow_read(&path) else {
                             continue;
                         };
@@ -1499,19 +1521,47 @@ impl<'a, B: StorageBackend> Repository<'a, B> {
                         } else {
                             Box::new(&mut f)
                         };
+                        let mut in_file = 0u64;
                         if let Ok(chunks) = chunk_reader(reader, chunk_cfg) {
                             for c in chunks.flatten() {
-                                if !existing_index.contains_key(&c.id) && seen_chunks.insert(c.id) {
-                                    new_bytes = new_bytes.saturating_add(c.data.len() as u64);
+                                if obs.is_cancelled() {
+                                    return Err(RepoError::Cancelled);
                                 }
+                                let clen = c.data.len() as u64;
+                                in_file = in_file.saturating_add(clen);
+                                if !existing_index.contains_key(&c.id) && seen_chunks.insert(c.id) {
+                                    new_bytes = new_bytes.saturating_add(clen);
+                                } else {
+                                    reused_chunks = reused_chunks.saturating_add(1);
+                                }
+                                obs.progress(Update {
+                                    files: files_done,
+                                    current: Some(&path),
+                                    new_bytes,
+                                    reused_chunks,
+                                    ..Update::new(
+                                        Phase::Estimate,
+                                        file_base.saturating_add(in_file.min(fm.size)),
+                                        Some(scan.bytes),
+                                    )
+                                });
                             }
                         };
+                        files_done = files_done.saturating_add(1);
+                        bytes_done = bytes_done.saturating_add(fm.size);
+                        obs.progress(Update {
+                            files: files_done,
+                            current: Some(&path),
+                            new_bytes,
+                            reused_chunks,
+                            ..Update::new(Phase::Estimate, bytes_done, Some(scan.bytes))
+                        });
                     }
                     _ => {}
                 }
             }
         }
-        Ok((scan, new_bytes))
+        Ok(new_bytes)
     }
 
     /// Delete snapshot manifests (full 64-hex IDs). Data stays in the packs until `prune`
